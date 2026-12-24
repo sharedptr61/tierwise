@@ -59,10 +59,11 @@ Tierwise measures every request of the session, in the main session and in every
 tierwise $1.30 measured · all-Opus est. $0.81–$0.87 · costs 49–62% more
 ```
 
-`/tierwise-savings` opens a panel with the measured cost and tokens by model and by agent, the estimate for all-Opus and for all-Fable, and how the estimate is made. At the end of a session the totals go into `.tierwise/ledger.md`.
+`/tierwise-savings` opens a panel with the measured cost and tokens by model version and by agent, the estimate for all-Opus and for all-Fable, and how the estimate is made. At the end of a session the totals go into `.tierwise/ledger.md`.
 
 - **Measured** figures are exact for the session's usage at list price (checked against Claude Code's own totals). On a subscription they show usage of your plan's limits in dollars, not a bill.
-- **Estimated** figures are a range for one model doing everything Tierwise did, reviews included, in one session. The low end reprices the same tokens without each subagent's start-up context; the high end adds what one growing session re-reads. A model's different thinking length, retries and success rate are not modelled.
+- **Estimated** figures are a range for one model doing everything Tierwise did, reviews included, in one session. The low end reprices the same tokens without each subagent's start-up context; the high end adds what one growing session re-reads. A model's different thinking length, retries and success rate are not modelled. Each estimate uses the version of that family your main session was running at the time, or the family's current version if it was on another family.
+- A version missing from the price list is priced as its family's current version, and a model Tierwise does not recognise counts as $0; the panel says so in both cases. Fast mode costs double but is counted at the standard price.
 - A loss is shown as a loss. The example above is real: a Fable plan made that session cost more than all-Opus, and 16–20% less than all-Fable.
 
 ## Install
@@ -76,9 +77,25 @@ From Claude Code:
 
 Restart Claude Code (or run `/reload-plugins`). The first time you load it, Claude Code asks whether to run the plugin's mod (in-process code with your permissions); Tierwise works without it, with coarser effort control.
 
-Requirements: Claude Code 2.1.299 or later (2.1.332 tested), Python 3.8+, git. Projects must be git repositories for task state and the gate. Install or update Claude Code with the native installer described in [Claude Code's setup guide](https://code.claude.com/docs/en/setup); the npm package can lag behind the required version.
+Requirements: Claude Code 2.1.299 or later (2.1.358 tested; Fable 5.2 needs 2.1.321, Opus 5.6 and Sonnet 5.6 need 2.1.354, and older releases run older versions), Python 3.8+, git. Projects must be git repositories for task state and the gate. Install or update Claude Code with the native installer described in [Claude Code's setup guide](https://code.claude.com/docs/en/setup); the npm package can lag behind the required version.
 
 **Platform:** Ubuntu (22.04 and 24.04 LTS). macOS and Windows are not supported in this release; support is planned once they have been tested.
+
+### Supported models
+
+Tierwise's agents name Claude Code's model aliases, so each one runs the version your Claude Code and provider give for that alias, and a new version needs no change to the routing. Every version below is priced and shown under its own name:
+
+| Alias | Current version | Also priced |
+| --- | --- | --- |
+| `fable` | Fable 5.2 (`claude-fable-5-2`) | 5.1, 5 |
+| `opus` | Opus 5.6 (`claude-opus-5-6`) | 5.5, 5, 4.8, 4.7, 4.6, 4.5, 4.1, 4 |
+| `sonnet` | Sonnet 5.6 (`claude-sonnet-5-6`) | 5.5, 5, 4.6, 4.5, 4 |
+| `haiku` | Haiku 5.5 (`claude-haiku-5-5`) | 4.5 |
+
+- On Amazon Bedrock, Google Cloud, Microsoft Foundry and Claude Platform on AWS, `haiku` is Haiku 4.5.
+- On Enterprise plans, an admin has to turn on Opus 5.6 and Sonnet 5.6; until then the aliases stay on 5.5.
+- To stay on a version, set `ANTHROPIC_DEFAULT_OPUS_MODEL` (or `_SONNET_`, `_HAIKU_`, `_FABLE_`) to its full ID.
+- Mythos 5.2, 5.1 and 5 (limited availability) are priced when your session uses them; no Tierwise agent does.
 
 ### Process skills (built in)
 
@@ -97,7 +114,7 @@ You can also run these yourself: `/tierwise:terse` (terse replies until "normal 
 
 ### Recommended companion
 
-- **security-guidance**, Anthropic's official security plugin, works well beside Tierwise; install it with `/plugin install security-guidance@claude-plugins-official`. It adds per-edit pattern warnings, an end-of-turn security review and a commit review. Tierwise never changes Claude Code's settings files. When security-guidance is installed, Tierwise suggests once per project that you add `"env": {"SECURITY_REVIEW_MODEL": "claude-sonnet-5-5"}` to `.claude/settings.local.json`, which runs its end-of-turn review on Sonnet (a full model ID: with a claude.ai sign-in the plugin passes the value straight to the API, which does not accept the `sonnet` alias). Put project rules in `.claude/claude-security-guidance.md` (template in `templates/`); Tierwise's security reviewer reads them too.
+- **security-guidance**, Anthropic's official security plugin, works well beside Tierwise; install it with `/plugin install security-guidance@claude-plugins-official`. It adds per-edit pattern warnings, an end-of-turn security review and a commit review. Tierwise never changes Claude Code's settings files. When security-guidance is installed, Tierwise suggests once per project that you add `"env": {"SECURITY_REVIEW_MODEL": "claude-sonnet-5-6"}` to `.claude/settings.local.json`, which runs its end-of-turn review on Sonnet (a full model ID: with a claude.ai sign-in the plugin passes the value straight to the API, which does not accept the `sonnet` alias). Use `claude-sonnet-5-5` if your organization has not enabled Sonnet 5.6: security-guidance does not replace a pinned model that is unavailable, so no review would run. On Amazon Bedrock, use your inference profile's ID instead (such as `us.anthropic.claude-sonnet-5-6`); Tierwise makes no suggestion there. Put project rules in `.claude/claude-security-guidance.md` (template in `templates/`); Tierwise's security reviewer reads them too.
 
 Tierwise also works beside other plugins. If one dispatches built-in `Explore`, `general-purpose` or `Plan` agents, Tierwise's guard sends that work to its own agents, so it runs on the intended model.
 
@@ -112,7 +129,7 @@ On the first code-changing prompt in a repository Tierwise writes `.claude/tierw
 - `checks.syntax` and `checks.secrets` are built in and always on: the syntax check parses changed Python, JSON, TOML (Python 3.11+) and JavaScript (needs node) files; the secret scan reads added lines, with an entropy filter on generic assignments. `checks.affected` is optional: a fast command for the affected tests that reads `TIERWISE_CHANGED_FILES` (newline-separated paths). After a failed syntax or affected check the other non-security checks are reported as skipped.
 - `syntax.exclude` (path globs): files the syntax check skips, such as test fixtures that are broken on purpose. JSX in `.js` files and comments in `devcontainer.json` are tolerated without it.
 - `secrets.rules` (`id`, `regex`, optional `minEntropy`) and `secrets.allow` (`paths` globs, `regexes`): your own secret patterns and allowances. An allow regex is tested against the matched secret only, never the rest of the line, so a comment beside a real key cannot allowlist it; every match on a line is checked.
-- `caps.taskBudgetUsd`: once a task's measured cost reaches it, planner, principal and debugger spawns stop and Tierwise asks you; scouts, analysts, builders and reviewers still run. Needs the mod.
+- `caps.taskBudgetUsd`: once a task's measured cost reaches it, planner, principal and debugger spawns stop and Tierwise asks you; scouts, analysts, builders and reviewers still run. Needs the mod. A model whose ID names no Claude family (such as a Bedrock application inference profile) counts as $0, so the cap does not see it.
 - The ledger records every debugging-ladder climb (`ladder: task <id> rung <a> -> <b> ...`) beside each gate result. The ladder climbs only when a check fails the same way again (numbers such as line numbers and timings are ignored); a failure the check has not shown before counts as progress and restarts at rung 1, so fixing one bug and uncovering the next does not call in the debugger or the principal.
 - Static analysis (`sast`) runs Semgrep only with your project's own `.semgrep.yml`, with `--metrics off`: Tierwise never pulls rules from the Semgrep registry, which would send data about your project out.
 - `caps.*`: replans, principal calls, parallel builders, gate blocks, check timeout, the weekly Fable warning level.

@@ -2,13 +2,13 @@
 export type Usage = { input: number; read: number; write5m: number; write1h: number; output: number }
 export type ModelTotals = { requests: number; cost: number; tokens: number; output: number }
 export type RoleTotals = { requests: number; cost: number; tokens: number }
-export type AgentRecord = { requests: number; rest: Usage; content: number; mainCtxAtStart: number; mainStepsAtEnd: number }
+export type AgentRecord = { requests: number; rest: Usage; content: number; mainModelAtStart?: string; mainCtxAtStart: number; mainStepsAtEnd: number }
 export type Tally = {
   requests: number
-  mainFamily?: string
+  mainModel?: string
   mainSteps: number
   mainCtx: number
-  main: Usage
+  main: Record<string, Usage>
   byModel: Record<string, ModelTotals>
   byRole: Record<string, RoleTotals>
   agents: Record<string, AgentRecord>

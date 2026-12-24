@@ -13,7 +13,7 @@ REQUIRED_REVIEWS = {"R0": [], "R1": ["code"], "R2": ["code", "security"], "R3": 
 # When Fable wrote the code, an R3 code review goes to Opus (tierwise:reviewer at xhigh), never Fable reviewing itself.
 REQUIRED_REVIEWS_FABLE_AUTHOR = {**REQUIRED_REVIEWS, "R3": ["code", "security"]}
 # security-guidance passes this value to the API as a model ID with a claude.ai sign-in; an alias is not accepted there.
-SG_REVIEW_MODEL = "claude-sonnet-5-5"
+SG_REVIEW_MODEL = "claude-sonnet-5-6"
 REVIEW_AGENT = {"code": "tierwise:reviewer", "security": "tierwise:security-reviewer", "principal": "tierwise:principal"}
 REVIEW_EFFORT = {"R1": "medium", "R2": "high", "R3": "xhigh"}
 
@@ -73,11 +73,15 @@ def ensure_config(root):
         json.dump(cfg, f, indent=2)
         f.write("\n")
     listed = ", ".join(f"{k}: `{v}`" for k, v in sorted(found.items())) or "nothing detected"
-    suggest = sg_installed() and not sg_env_set(root)
+    # Bedrock takes inference-profile IDs: a plain ID there would switch the review off.
+    bedrock = os.environ.get("CLAUDE_CODE_USE_BEDROCK") or os.environ.get("CLAUDE_CODE_USE_MANTLE")
+    suggest = sg_installed() and not sg_env_set(root) and not bedrock
     return (f"Tierwise wrote .claude/tierwise.json from auto-detection ({listed}). Show the user these check commands "
             "once, ask them to confirm or correct them, then set \"confirmed\": true."
             + (f" Also tell the user, once, that security-guidance's end-of-turn review can run on Sonnet if they add "
-               f"\"env\": {{\"SECURITY_REVIEW_MODEL\": \"{SG_REVIEW_MODEL}\"}} to .claude/settings.local.json; "
+               f"\"env\": {{\"SECURITY_REVIEW_MODEL\": \"{SG_REVIEW_MODEL}\"}} to .claude/settings.local.json "
+               "(\"claude-sonnet-5-5\" if their organization has not enabled Sonnet 5.6: security-guidance does not "
+               "replace a pinned model that is unavailable, so no review would run); "
                "Tierwise does not change settings files itself." if suggest else ""))
 
 

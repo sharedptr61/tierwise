@@ -2,6 +2,24 @@
 
 All notable changes to Tierwise are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-24
+
+### Added
+- Opus 5.6 (`claude-opus-5-6`) and Sonnet 5.6 (`claude-sonnet-5-6`). Tierwise's agents reach them through Claude Code's aliases, with Claude Code 2.1.354 or later.
+- The savings panel names each model version, and says when a version has no listed price or a model is not recognised.
+- "Supported models" in the plugin README.
+
+### Fixed
+- Every version is priced at its own list price. Before, a family had one price: Haiku 4.5 was counted at as little as a tenth of its price, older Opus, Fable and Sonnet versions too low, and Mythos at $0. On those models a task now reaches `caps.taskBudgetUsd` sooner.
+- A session that Claude Code moves to another version part way, for example after a safety flag, keeps a correct one-model estimate.
+- The ledger notes every agent run that changed model part way. Before, a review that started on Opus 5.x and was moved to Opus 4.8 was not noted.
+- The security-guidance model suggestion is no longer made on Amazon Bedrock, which takes another form of model ID.
+- Model IDs are cleaned before they are written to the ledger.
+
+### Changed
+- The model suggested for security-guidance's end-of-turn review is `claude-sonnet-5-6`, or `claude-sonnet-5-5` where Sonnet 5.6 is not enabled. A model you already set is left alone.
+- The savings panel of a session that is open during the update starts again from zero.
+
 ## [1.0.2] - 2026-11-27
 
 ### Fixed
@@ -38,6 +56,7 @@ First public release.
 - Supported on Ubuntu 22.04 and 24.04 LTS, tested in CI with Python 3.8, 3.10 and 3.12. Developed with Claude Code 2.1.332.
 - macOS and Windows are not supported in this release.
 
+[1.1.0]: https://github.com/sharedptr61/tierwise/compare/v1.0.2...main
 [1.0.2]: https://github.com/sharedptr61/tierwise/releases/tag/v1.0.2
 [1.0.1]: https://github.com/sharedptr61/tierwise/releases/tag/v1.0.1
 [1.0.0]: https://github.com/sharedptr61/tierwise/releases/tag/v1.0.0

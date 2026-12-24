@@ -298,9 +298,14 @@ def pre_handback(inp):
                 "risks, or none\nREPORT: path of the full report under .tierwise/reports/, or none")
 
 
+def clean_model_id(model):
+    """A model ID safe to write on one ledger line; it comes from the API or a gateway."""
+    return re.sub(r"[^\w.:/@\[\]-]", "?", str(model))[:200]
+
+
 def read_transcript(path):
-    """Models, output tokens, whether a report was handed back, and any error text, from a subagent transcript."""
-    info = {"models": [], "output": 0, "handback": False, "errors": []}
+    """The model launched, the models that answered, output tokens, whether a report was handed back, and any error text, from a subagent transcript."""
+    info = {"launched": None, "models": [], "output": 0, "handback": False, "errors": []}
     try:
         with open(path) as f:
             for line in f:
@@ -308,12 +313,16 @@ def read_transcript(path):
                     row = json.loads(line)
                 except ValueError:
                     continue
+                attached = row.get("attachment")
+                if not info["launched"] and isinstance(attached, dict) and attached.get("type") == "model":
+                    launched = (attached.get("identity") or {}).get("modelId")
+                    info["launched"] = clean_model_id(launched) if launched else None
                 msg = row.get("message") or {}
                 if row.get("type") != "assistant" or not isinstance(msg, dict):
                     continue
                 model = msg.get("model")
-                if model and model not in info["models"] and model != "<synthetic>":
-                    info["models"].append(model)
+                if model and model != "<synthetic>" and clean_model_id(model) not in info["models"]:
+                    info["models"].append(clean_model_id(model))
                 info["output"] += (msg.get("usage") or {}).get("output_tokens", 0) or 0
                 for block in msg.get("content") or []:
                     if isinstance(block, dict) and block.get("type") == "tool_use" and \
@@ -327,6 +336,37 @@ def read_transcript(path):
 
 
 LIMIT_TEXT = re.compile(r"(?i)fable limit|usage credits|weekly limit|rate.?limit|limit reached")
+
+
+# The same reading of a model ID as MODEL in hooks/savings.js: family, major, minor; a date is not a version.
+MODEL_VERSION = re.compile(r"(fable|mythos|opus|sonnet|haiku)-(\d{1,2})(?!\d)(?:[-.]([1-9]\d?)(?!\d))?")
+
+
+def model_version(model):
+    """What tells one model from another: its family and version, or the whole ID when it names none."""
+    m = re.search("claude-" + MODEL_VERSION.pattern, model) or MODEL_VERSION.search(model)
+    return m.groups() if m else model
+
+
+def model_notes(name, models, launched=None):
+    """What the ledger points out about the models an agent ran on (distinct IDs, in order of first use).
+
+    `launched` is the model it was started on: a run moved on its first request has no response from it."""
+    notes = []
+    if not models:
+        return notes
+    if name in ("planner", "principal") and not any("fable" in m for m in models):
+        notes.append("did not run on Fable")
+    # shortcut: names Opus 5, revisit when Opus 6 ships
+    if name in ("reviewer", "security-reviewer") and not any("opus-5" in m for m in models):
+        notes.append("did not run on Opus 5.x (safety classifier, or a pinned version?)")
+    ran = {}  # one ID per version: claude-haiku-4-5 and claude-haiku-4-5-20251001 are the same model
+    for model in ([launched] if launched else []) + models:
+        ran.setdefault(model_version(model), model)
+    if len(ran) > 1:
+        # Claude Code re-runs a flagged request on an older model, and the agent stays on it.
+        notes.append(f"re-routed from {' to '.join(ran.values())} (safety classifier, or a usage limit?)")
+    return notes
 
 
 def subagent_stop(inp):
@@ -371,11 +411,8 @@ def subagent_stop(inp):
                 s["task"]["plan"] = os.path.relpath(plans[-1], root)
                 s["task"]["phase"] = "plan"
     ran = ", ".join(info["models"]) or "unknown model"
-    surprise = ""
-    if name in ("planner", "principal") and info["models"] and not any("fable" in m for m in info["models"]):
-        surprise = " · NOTE: did not run on Fable"
-    if name == "security-reviewer" and info["models"] and not any("opus-5" in m for m in info["models"]):
-        surprise = " · NOTE: re-routed off Opus 5.5 (safety classifier?)"
+    notes = model_notes(name, info["models"], info["launched"])
+    surprise = f" · NOTE: {'; '.join(notes)}" if notes else ""
     ledger(root, f"return {agent} ran on {ran} · effort {effort or '?'} · {info['output']:,} output tokens · "
                  f"{'report delivered' if info['handback'] else 'NO report'}{surprise}")
     return {"systemMessage": message} if message else None

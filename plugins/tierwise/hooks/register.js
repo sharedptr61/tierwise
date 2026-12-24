@@ -7,7 +7,7 @@ import { addStep, addTaskUsage, nameAgent, newTally, panelLines, statusLine, sum
 
 const PANE = 'tierwise-savings'
 // Change the shape tag when the tally's fields change: it declines what an earlier version stored.
-const tally = atom({ plugin: 'tierwise', key: 'tally' }, newTally(), { shape: 'tally-1' })
+const tally = atom({ plugin: 'tierwise', key: 'tally' }, newTally(), { shape: 'tally-2' })
 
 async function classify($, prompt, label) {
   const argv = ['python3', `${$.plugin.root}/bin/classify-risk`, '--mod', ...(label ? ['--label', label] : [])]

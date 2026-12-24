@@ -12,6 +12,8 @@ Three approaches did the same two jobs:
 | **All-Opus** | Every agent on Opus |
 | **All-Fable** | Every agent on Fable |
 
+The versions were Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.2.
+
 **Job 1: research and evaluation.** Four researchers search GitHub, Hugging Face and the literature for capabilities that could improve the plugin; two evaluators then score the findings, verify sources and write integration plans.
 
 **Job 2: build, test, review, fix.** Four builders implement a specified change to the plugin in four units (a syntax check and secret-scan improvements, a gate change, a per-task budget cap, documentation); a test runner runs all suites; a reviewer reviews the whole diff; fixers address blocking findings, at most two rounds.
@@ -100,6 +102,7 @@ Working days are 8 hours. Each user saves their own time; the totals add up time
 **Limits of the evaluation:**
 - Three Tierwise runs and one run each of all-Opus and all-Fable is a small sample.
 - The evaluation ran on Linux with Claude Code 2.1.332. Tierwise is supported on Ubuntu.
+- Opus 5.6 and Sonnet 5.6 came out later, at the same list prices. Quality, speed and tokens per job on them have not been measured.
 - All-Opus and all-Fable ran on 26 November 2026, Tierwise on 27 November, with the same scripts and prompts.
 - The judging panel held six outputs per stage: the five here, plus one from an earlier Tierwise configuration (not reported).
 - These runs measure Tierwise's model routing in multi-agent workflows. They do not exercise the plugin's hooks or check gate in an interactive session.

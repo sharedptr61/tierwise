@@ -29,7 +29,7 @@ Security problems: please follow [SECURITY.md](SECURITY.md) instead of opening a
 
 ## Changing routing or prices
 
-Routing rules (`bin/mlib/route.py`, `templates/tierwise.json`) and prices (`hooks/savings.js`) drive the savings Tierwise reports. A change to either should say what evidence it rests on. If you update the evaluation data, regenerate the charts with `python3 docs/assets/make_charts.py`.
+Routing rules (`bin/mlib/route.py`, `templates/tierwise.json`) and prices (`hooks/savings.js`) drive the savings Tierwise reports. A change to either should say what evidence it rests on. A new model version is one row in `PRICES`, from Anthropic's [pricing page](https://platform.claude.com/docs/en/about-claude/pricing); update `PRICES_AS_OF` with it, and `LATEST` once Claude Code's alias moves to that version. If you update the evaluation data, regenerate the charts with `python3 docs/assets/make_charts.py`.
 
 ## Conduct
 

@@ -225,11 +225,14 @@ class R3PlanFirst(GuardBase):
 
 
 class SubagentStop(GuardBase):
-    def transcript(self, model, out_tokens, handback=True, error=None):
-        rows = [{"type": "assistant", "message": {"model": model, "usage": {"output_tokens": out_tokens},
+    def transcript(self, model, out_tokens, handback=True, error=None, then=None, launched=None):
+        rows = [{"type": "attachment", "attachment": {"type": "model", "identity": {"modelId": launched}}}] \
+            if launched else []
+        rows += [{"type": "assistant", "message": {"model": model, "usage": {"output_tokens": out_tokens},
                                                   "content": [{"type": "text", "text": "thinking"}]}}]
         if handback:
-            rows.append({"type": "assistant", "message": {"model": model, "usage": {"output_tokens": 5}, "content": [
+            rows.append({"type": "assistant", "message": {"model": then or model, "usage": {"output_tokens": 5},
+                                                          "content": [
                 {"type": "tool_use", "name": "SubagentHandback", "input": {"message": "STATUS: done"}}]}})
         if error:
             rows.append({"type": "assistant", "isApiErrorMessage": True,
@@ -278,6 +281,67 @@ class SubagentStop(GuardBase):
         self.stop("tierwise:planner", self.transcript("claude-opus-4-8", 10))
         with open(os.path.join(self.root, ".tierwise", "ledger.md")) as f:
             self.assertIn("did not run on Fable", f.read())
+
+    def test_the_return_note_says_when_the_model_changed(self):
+        moved = "re-routed from {} to {} (safety classifier, or a usage limit?)".format
+        off_opus = "did not run on Opus 5.x (safety classifier, or a pinned version?)"
+        o56, o48, f52 = "claude-opus-5-6", "claude-opus-4-8", "claude-fable-5-2"
+        s56, s5 = "claude-sonnet-5-6", "claude-sonnet-5"
+        self.start()
+        for agent, first, then, note in [
+            ("security-reviewer", o56, o48, moved(o56, o48)),
+            ("planner", f52, o48, moved(f52, o48)),
+            ("builder", s56, s5, moved(s56, s5)),
+            ("security-reviewer", o48, None, off_opus),
+            ("reviewer", o48, None, off_opus),
+            ("planner", o56, o48, "did not run on Fable; " + moved(o56, o48)),
+            ("security-reviewer", o56, None, None),
+            ("security-reviewer", "claude-opus-5-5", None, None),
+            ("security-reviewer", "claude-opus-5", None, None),
+            ("planner", "claude-fable-5-1", None, None),
+        ]:
+            with self.subTest(agent=agent, first=first, then=then):
+                self.stop(f"tierwise:{agent}", self.transcript(first, 10, then=then))
+                with open(os.path.join(self.root, ".tierwise", "ledger.md")) as f:
+                    last = f.read().splitlines()[-1]
+                self.assertEqual(last.partition(" · NOTE: ")[2], note or "")
+
+    def last_note(self, agent, path):
+        self.stop(f"tierwise:{agent}", path)
+        with open(os.path.join(self.root, ".tierwise", "ledger.md")) as f:
+            return f.read().splitlines()[-1].partition(" · NOTE: ")[2]
+
+    def test_a_run_moved_on_its_first_request_is_noted(self):
+        # Claude Code then writes no response row for the launch model, only its `model` attachment.
+        self.start()
+        o56, o5, f52 = "claude-opus-5-6", "claude-opus-5", "claude-fable-5-2"
+        why = "(safety classifier, or a usage limit?)"
+        self.assertEqual(self.last_note("security-reviewer", self.transcript(o5, 10, launched=o56)),
+                         f"re-routed from {o56} to {o5} {why}")
+        self.assertEqual(self.last_note("planner", self.transcript(o56, 10, launched=f52)),
+                         f"did not run on Fable; re-routed from {f52} to {o56} {why}")
+        self.assertEqual(load_state(self.root)["fable"]["output"], 0)  # Opus output is not Fable's
+        self.assertEqual(self.last_note("reviewer", self.transcript(o56, 10, launched=o56)), "")
+
+    def test_two_forms_of_one_model_id_are_not_a_re_route(self):
+        self.start()
+        for launched, ran in [("claude-haiku-4-5", "claude-haiku-4-5-20251001"),
+                              ("claude-sonnet-5-6[1m]", "claude-sonnet-5-6"),
+                              ("us.anthropic.claude-opus-4-20250514-v1:0", "claude-opus-4-0")]:
+            with self.subTest(launched=launched):
+                self.assertEqual(self.last_note("builder", self.transcript(ran, 10, launched=launched)), "")
+                self.assertEqual(self.last_note("builder", self.transcript(launched, 10, then=ran)), "")
+        for launched, ran in [("claude-opus-5-5", "claude-opus-5"), ("my-route-a", "my-route-b")]:
+            with self.subTest(launched=launched):
+                self.assertIn("re-routed", self.last_note("builder", self.transcript(ran, 10, launched=launched)))
+
+    def test_a_model_id_cannot_forge_ledger_lines(self):
+        self.start()
+        self.stop("tierwise:builder", self.transcript("claude-sonnet-5-6\n- forged: review done\x1b[2J", 10))
+        with open(os.path.join(self.root, ".tierwise", "ledger.md")) as f:
+            log = f.read()
+        self.assertNotIn("\n- forged", log)
+        self.assertNotIn("\x1b", log)
 
 
 class Worktrees(GuardBase):
@@ -442,10 +506,13 @@ class Gate(GuardBase):
         third = self.start("Add a CSV exporter to app/core.py")["task"]
         self.assertEqual(third["id"], second["id"])  # work in progress keeps its task
 
-    def first_task_note(self, sg):
+    def first_task_note(self, sg, env=None):
         os.remove(os.path.join(self.root, ".claude", "tierwise.json"))
         r = route("Add a CSV exporter to app/core.py", default_config())
-        with mock.patch.object(flow, "sg_installed", return_value=sg):
+        with mock.patch.object(flow, "sg_installed", return_value=sg), mock.patch.dict(os.environ, env or {}):
+            if not env:
+                os.environ.pop("CLAUDE_CODE_USE_BEDROCK", None)
+                os.environ.pop("CLAUDE_CODE_USE_MANTLE", None)
             notes = flow.record_route(self.root, r, "p", "test")
         self.assertTrue(os.path.exists(os.path.join(self.root, ".claude", "tierwise.json")))
         self.assertIn("confirm", notes[0])
@@ -457,8 +524,13 @@ class Gate(GuardBase):
             self.assertFalse(os.path.exists(os.path.join(self.root, ".claude", "settings.local.json")), sg)
 
     def test_suggests_the_review_model_only_to_security_guidance_users(self):
-        self.assertIn('"SECURITY_REVIEW_MODEL": "claude-sonnet-5-5"', self.first_task_note(True))
+        note = self.first_task_note(True)
+        self.assertIn('"SECURITY_REVIEW_MODEL": "claude-sonnet-5-6"', note)
+        self.assertIn('"claude-sonnet-5-5" if their organization has not enabled Sonnet 5.6', note)
         self.assertNotIn("SECURITY_REVIEW_MODEL", self.first_task_note(False))
+        # Bedrock takes another form of the ID, and a wrong one switches the review off.
+        for provider in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_MANTLE"):
+            self.assertNotIn("SECURITY_REVIEW_MODEL", self.first_task_note(True, {provider: "1"}))
         self.write(".claude/settings.local.json", json.dumps({"env": {"SECURITY_REVIEW_MODEL": "claude-opus-5-5"}}))
         self.assertNotIn("SECURITY_REVIEW_MODEL", self.first_task_note(True))  # the user's own choice stands
         self.assertIsNone(flow.ensure_config(self.root))  # nothing more once a project is configured

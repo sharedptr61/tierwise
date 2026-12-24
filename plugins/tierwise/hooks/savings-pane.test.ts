@@ -20,7 +20,7 @@ function seeded() {
 
 test('the pane shows the session measured and against both baselines, on every surface', async ($, on) => {
   // Stored as an atom with a shape keeps it: { shape, value }.
-  on('state.get', () => ({ value: { value: { shape: 'tally-1', value: seeded() }, version: 1 } }))
+  on('state.get', () => ({ value: { value: { shape: 'tally-2', value: seeded() }, version: 1 } }))
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /^Measured: \$1\.30/ }))?.text).toBe('Measured: $1.30 · 364K tokens · 12 requests')
@@ -30,6 +30,19 @@ test('the pane shows the session measured and against both baselines, on every s
 })
 
 test('an empty session says so', async ($) => {
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /No requests/ }))?.text).toBe('No requests recorded yet.')
+  await ui.unmount()
+})
+
+test('a tally stored by 1.0.2 is declined, not misread', async ($, on) => {
+  const usage = { input: 1, read: 0, write5m: 0, write1h: 0, output: 1000 }
+  const old = {
+    requests: 1, mainFamily: 'opus', mainSteps: 1, mainCtx: 1, main: usage,
+    byModel: { opus: { requests: 1, cost: 0.02, tokens: 1001, output: 1000 } },
+    byRole: { 'main session': { requests: 1, cost: 0.02, tokens: 1001 } }, agents: {}, agentTypes: {},
+  }
+  on('state.get', () => ({ value: { value: { shape: 'tally-1', value: old }, version: 1 } }))
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /No requests/ }))?.text).toBe('No requests recorded yet.')
   await ui.unmount()

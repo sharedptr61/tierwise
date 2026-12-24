@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <img alt="Version 1.0.2" src="https://img.shields.io/badge/version-1.0.2-blue">
+  <img alt="Version 1.1.0" src="https://img.shields.io/badge/version-1.1.0-blue">
   <img alt="Platform: Ubuntu" src="https://img.shields.io/badge/platform-Ubuntu-E95420?logo=ubuntu&logoColor=white">
   <img alt="Claude Code 2.1.299+" src="https://img.shields.io/badge/Claude%20Code-2.1.299%2B-orange">
   <img alt="Python 3.8+" src="https://img.shields.io/badge/python-3.8%2B-informational">
@@ -36,7 +36,7 @@ In a head-to-head evaluation on the same research and build jobs, Tierwise did t
 | Research quality (blind, of 100) | 83.7 | 83.0 | **91.0** |
 | Build quality (blind, % of max) | 67.2% | **75.0%** | 60.8% |
 
-Tierwise figures are the average of three runs; all-Opus and all-Fable were run once each. Same jobs, prompts, starting code and hidden tests for all three. [Method, data and limits →](docs/evaluation.md)
+Tierwise figures are the average of three runs; all-Opus and all-Fable were run once each. Same jobs, prompts, starting code and hidden tests for all three. Measured in November 2026 on Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.2; not repeated on Opus 5.6 and Sonnet 5.6, whose list prices are the same. [Method, data and limits →](docs/evaluation.md)
 
 ## Savings
 
@@ -102,7 +102,7 @@ In Claude Code:
 
 Then run `/reload-plugins` or restart. The first time, Claude Code asks whether to run Tierwise's mod (in-process code that sets effort per prompt and measures cost); Tierwise also works without it, with coarser effort control.
 
-**Requirements:** Claude Code 2.1.299 or later, Python 3.8+, git; projects must be git repositories. Install or update Claude Code with the native installer described in [Claude Code's setup guide](https://code.claude.com/docs/en/setup); the npm package can lag behind the required version.
+**Requirements:** Claude Code 2.1.299 or later (2.1.354 or later for Opus 5.6 and Sonnet 5.6; see [Supported models](plugins/tierwise/README.md#supported-models)), Python 3.8+, git; projects must be git repositories. Install or update Claude Code with the native installer described in [Claude Code's setup guide](https://code.claude.com/docs/en/setup); the npm package can lag behind the required version.
 
 **Platform:** Ubuntu (22.04 and 24.04 LTS). macOS and Windows are not supported in this release; support is planned once they have been tested.
 

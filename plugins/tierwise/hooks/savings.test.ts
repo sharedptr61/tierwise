@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import bugfix from './fixtures/bugfix-run.js'
 import planner from './fixtures/planner-run.js'
-import { addStep, addTaskUsage, cost, nameAgent, newTally, panelLines, parts, statusLine, summarize, verdict } from './savings.js'
+import { PRICES, addStep, addTaskUsage, cost, nameAgent, newTally, panelLines, parts, statusLine, summarize, verdict } from './savings.js'
 
 function replay(run) {
   let t = newTally()
@@ -21,7 +21,7 @@ test('measured cost reproduces what Claude Code reported for real runs', async (
 
 test('model and role breakdowns add up to the total', async () => {
   const s = replay(planner)
-  expect(Object.keys(s.byModel).sort()).toEqual(['fable', 'haiku', 'opus'])
+  expect(Object.keys(s.byModel).sort()).toEqual(['fable-5-2', 'haiku-5-5', 'opus-5-5'])
   const byModel = Object.values(s.byModel).reduce((a, m) => a + m.cost, 0)
   const byRole = Object.values(s.byRole).reduce((a, r) => a + r.cost, 0)
   expect(Math.abs(byModel - s.measured.cost) < 1e-9).toBe(true)
@@ -111,8 +111,122 @@ test('task usage adds each priced request to its task and keeps the others', asy
 
 test('task usage prices each request by its own model and starts over from a bad record', async () => {
   const usage = { output_tokens: 1000 }
-  expect(addTaskUsage({}, 't', { model: 'claude-fable-5', usage }).t.cost).toBe(0.04)
+  expect(addTaskUsage({}, 't', { model: 'claude-fable-5', usage }).t.cost).toBe(0.05)
   expect(addTaskUsage(undefined, 't', { model: 'claude-haiku-5', usage }).t.cost).toBe(0.0005)
   expect(addTaskUsage([], 't', { model: 'unknown', usage }).t).toEqual({ cost: 0, tokens: 1000, requests: 1 })
   expect(addTaskUsage({ t: 'junk' }, 't', { model: 'claude-opus-5-5', usage }).t.requests).toBe(1)
+})
+
+const near = (a, b) => Math.abs(a - b) < 1e-9
+const U = { input_tokens: 10_000, cache_read_input_tokens: 50_000, output_tokens: 1000 }
+const ARN = 'arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2'
+const write1h = (n) => ({ cache_creation_input_tokens: n, ephemeral_1h_input_tokens: n })
+const write5m = (n) => ({ cache_creation_input_tokens: n, ephemeral_5m_input_tokens: n })
+
+function run(steps) {
+  return summarize(steps.reduce((t, s) => addStep(t, s), newTally()))
+}
+
+test('each version is charged its own list price', async () => {
+  const expected = {
+    0.13: ['fable-5-2', 'mythos-5-2'],
+    0.1625: ['fable-5-1', 'mythos-5-1'],
+    0.2: ['fable-5', 'mythos-5'],
+    0.07: ['opus-5-6', 'opus-5-5', 'opus-5-7'], // 5.7 is not listed: the current version's price
+    0.1: ['opus-5', 'opus-4-8', 'opus-4-7', 'opus-4-6', 'opus-4-5@20251101'],
+    0.3: ['opus-4-1', 'opus-4-20250514'],
+    0.035: ['sonnet-5-6', 'sonnet-5-5'],
+    0.04: ['sonnet-5'],
+    0.06: ['sonnet-4-6', 'sonnet-4-5', 'sonnet-4'],
+    0.002: ['haiku-5-5'],
+    0.02: ['haiku-4-5-20251001'],
+  }
+  const wrong: string[] = []
+  const check = (model, dollars) => {
+    const got = addTaskUsage({}, 't', { model, usage: U }).t.cost
+    if (!near(got, dollars)) wrong.push(`${model}: ${got}, not ${dollars}`)
+  }
+  for (const [dollars, ids] of Object.entries(expected)) for (const id of ids) check(`claude-${id}`, Number(dollars))
+  check(ARN, 0)
+  expect(wrong).toEqual([])
+})
+
+test('only Haiku 5.5 has a long-prompt price', async () => {
+  const usage = { cache_read_input_tokens: 150_000, output_tokens: 1000 }
+  expect(near(addTaskUsage({}, 't', { model: 'claude-haiku-5-5', usage }).t.cost, 0.01)).toBe(true)
+  expect(near(addTaskUsage({}, 't', { model: 'claude-haiku-4-5-20251001', usage }).t.cost, 0.02)).toBe(true)
+})
+
+test('every model ID form is tallied under its version', async () => {
+  const cases: [string | undefined, string][] = [
+    ['claude-opus-5-6', 'opus-5-6'],
+    ['claude-opus-4-20250514', 'opus-4'],
+    ['claude-opus-4-0', 'opus-4'],
+    ['anthropic/claude-opus-4.8', 'opus-4-8'],
+    ['claude-opus-5-7', 'opus-5-7'],
+    ['haiku-proxy/claude-opus-5-6', 'opus-5-6'], // a route's name in front does not decide
+    ['opus', 'opus'],
+    [ARN, 'other'],
+    ['__proto__', 'other'],
+    ['', 'other'],
+    [undefined, 'other'],
+  ]
+  for (const k of Object.keys(PRICES)) {
+    const forms = [`claude-${k}`, `claude-${k}-20251001`, `us.anthropic.claude-${k}-20251001-v1:0`, `global.anthropic.claude-${k}`, `claude-${k}@20251101`, `claude-${k}[1m]`]
+    for (const id of forms) cases.push([id, k])
+  }
+  const wrong = cases.flatMap(([id, key]) => {
+    const got = Object.keys(addStep(newTally(), { model: id, usage: U }).byModel)
+    return got.length === 1 && got[0] === key ? [] : [`${id}: ${got}, not ${key}`]
+  })
+  expect(wrong).toEqual([])
+})
+
+test('a session on any single version equals its own baseline', async () => {
+  const main = bugfix.steps.filter((s) => !s.agentId)
+  const known = { 'opus-5-6': 0.309947, 'opus-4-8': 0.4533875, 'fable-5-2': 0.567131 }
+  const wrong: string[] = []
+  for (const v of ['opus-5-6', 'opus-5-5', 'opus-5', 'opus-4-8', 'opus-4-1', 'opus-5-7', 'fable-5-2', 'fable-5-1', 'fable-5']) {
+    const s = run(main.map((x) => ({ ...x, model: `claude-${v}` })))
+    const b = s.baselines[v.split('-')[0]]
+    if (!near(b.low, s.measured.cost) || !near(b.high, s.measured.cost)) wrong.push(`${v}: ${b.low}-${b.high}, measured ${s.measured.cost}`)
+    if (known[v] && !near(s.measured.cost, known[v])) wrong.push(`${v}: measured ${s.measured.cost}, not ${known[v]}`)
+  }
+  expect(wrong).toEqual([])
+})
+
+test('a session re-routed from Opus 5.6 to 4.8 half way equals its own baseline', async () => {
+  const s = run([
+    { model: 'claude-opus-5-6', usage: { input_tokens: 1000, ...write1h(10_000), output_tokens: 1000 } },
+    { model: 'claude-opus-4-8', usage: { input_tokens: 1000, cache_read_input_tokens: 10_000, ...write5m(2000), output_tokens: 1000 } },
+  ])
+  expect(near(s.measured.cost, 0.1515)).toBe(true)
+  expect(near(s.baselines.opus.low, 0.1515) && near(s.baselines.opus.high, 0.1515)).toBe(true)
+  expect(near(s.baselines.fable.low, 0.278)).toBe(true)
+  expect(statusLine(s, 'main')?.endsWith('no delegation yet')).toBe(true)
+})
+
+test('an agent is priced at the model the main session ran when it started', async () => {
+  const session = (first, second) => run([
+    ...(first ? [{ model: first, usage: { ...write1h(10_000), output_tokens: 1000 } }] : []),
+    { agentId: 'a', model: 'claude-sonnet-5-6', usage: { ...write5m(4000), output_tokens: 500 } },
+    { agentId: 'a', model: 'claude-sonnet-5-6', usage: { cache_read_input_tokens: 4000, ...write5m(1000), output_tokens: 200 } },
+    ...(second ? [{ model: second, usage: { cache_read_input_tokens: 10_000, output_tokens: 100 } }] : []),
+  ])
+  const range = (s) => [s.baselines.opus.low, s.baselines.opus.high].map((x) => x.toFixed(6))
+  expect(range(session('claude-opus-4-8', 'claude-opus-4-8'))).toEqual(['0.162000', '0.172850'])
+  expect(range(session('claude-opus-5-6', 'claude-opus-4-8'))).toEqual(['0.130300', '0.134640'])
+  expect(range(session(undefined, undefined))).toEqual(['0.022800', '0.022800'])
+})
+
+test('the panel names each version, and says when a price is borrowed or missing', async () => {
+  const ids = ['claude-opus-5-6', 'claude-opus-5-7', 'claude-haiku-4-5-20251001', ARN]
+  const lines = panelLines(run(ids.map((model) => ({ model, usage: U })))).map((l) => l.text)
+  for (const name of ['  Opus 5.6 ', '  Opus 5.7 ', '  Haiku 4.5 ']) expect(lines.some((l) => l.startsWith(name))).toBe(true)
+  expect(lines).toContain('  Opus 5.7: version not in the price list, priced as Opus 5.6.')
+  expect(lines).toContain('  other: model not recognised, counted at $0, so the savings below are overstated.')
+  expect(lines).toContain("  Versions: the main session's own, or else the current one (Opus 5.6, Fable 5.2).")
+  const real = panelLines(replay(planner)).map((l) => l.text).join('\n')
+  for (const name of ['Opus 5.5', 'Fable 5.2', 'Haiku 5.5']) expect(real.includes(`  ${name} `)).toBe(true)
+  expect(real.includes('priced as')).toBe(false)
 })
