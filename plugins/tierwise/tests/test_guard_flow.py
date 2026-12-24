@@ -224,6 +224,11 @@ class R3PlanFirst(GuardBase):
         self.assertIsNone(self.edit_main("app/core.py"))
 
 
+def stamp(ago=0):
+    """A transcript row's time, as Claude Code writes it."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - ago)) + ".250Z"
+
+
 class SubagentStop(GuardBase):
     def transcript(self, model, out_tokens, handback=True, error=None, then=None, launched=None):
         rows = [{"type": "attachment", "attachment": {"type": "model", "identity": {"modelId": launched}}}] \
@@ -231,7 +236,8 @@ class SubagentStop(GuardBase):
         rows += [{"type": "assistant", "message": {"model": model, "usage": {"output_tokens": out_tokens},
                                                   "content": [{"type": "text", "text": "thinking"}]}}]
         if handback:
-            rows.append({"type": "assistant", "message": {"model": then or model, "usage": {"output_tokens": 5},
+            rows.append({"type": "assistant", "timestamp": stamp(),
+                         "message": {"model": then or model, "usage": {"output_tokens": 5},
                                                           "content": [
                 {"type": "tool_use", "name": "SubagentHandback", "input": {"message": "STATUS: done"}}]}})
         if error:
@@ -322,6 +328,76 @@ class SubagentStop(GuardBase):
                          f"did not run on Fable; re-routed from {f52} to {o56} {why}")
         self.assertEqual(load_state(self.root)["fable"]["output"], 0)  # Opus output is not Fable's
         self.assertEqual(self.last_note("reviewer", self.transcript(o56, 10, launched=o56)), "")
+
+    def test_a_response_written_as_several_rows_is_counted_once(self):
+        # Claude Code writes one row per content block, each repeating the response's usage.
+        rows = [("m1", 40), ("m1", 100), ("m1", 100), ("m2", 7), (None, 3), (None, 3)]
+        path = os.path.join(self.tmp, "blocks.jsonl")
+        with open(path, "w") as f:
+            for mid, out in rows:
+                f.write(json.dumps({"type": "assistant", "message": {
+                    "id": mid, "model": "claude-fable-5-2", "usage": {"output_tokens": out}, "content": []}}) + "\n")
+        self.assertEqual(guard.read_transcript(path)["output"], 113)  # 100 + 7, and rows with no id each count
+
+    def test_a_resumed_agent_counts_only_what_is_new(self):
+        self.start()
+        path = self.transcript("claude-fable-5-2", 100)
+        self.stop("tierwise:principal", path)
+        self.assertEqual(load_state(self.root)["fable"]["output"], 105)
+        with locked_state(self.root) as s:
+            s["task"]["reviews"] = {}
+        with open(path, "a") as f:  # resumed, then stopped without a report
+            f.write("\n" + json.dumps({"type": "assistant", "message": {
+                "model": "claude-opus-5-6", "usage": {"output_tokens": 7}, "content": []}}) + "\n")
+        self.assertIn("re-routed from claude-fable-5-2 to claude-opus-5-6", self.last_note("principal", path))
+        st = load_state(self.root)
+        self.assertEqual(st["fable"]["output"], 112)
+        self.assertEqual(st["task"]["reviews"], {})  # the earlier report is not a review of the new code
+        with open(path, "a") as f:
+            f.write(json.dumps({"type": "assistant", "timestamp": stamp(), "message": {"model": "claude-fable-5-2", "content": [
+                {"type": "tool_use", "name": "SubagentHandback", "input": {}}]}}) + "\n")
+        self.stop("tierwise:principal", path)
+        self.assertIn("principal", load_state(self.root)["task"]["reviews"])
+
+    def test_a_half_written_last_row_is_read_at_the_next_stop(self):
+        path = self.transcript("claude-opus-5-6", 100)
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(text[:-20])
+        first = guard.read_transcript(path)
+        self.assertEqual((first["output"], first["handback"]), (100, False))
+        with open(path, "w") as f:
+            f.write(text)
+        second = guard.read_transcript(path, first["end"])
+        self.assertEqual((second["output"], second["handback"]), (5, True))
+
+    def test_the_oldest_read_positions_are_dropped_first(self):
+        self.start()
+        with locked_state(self.root) as s:
+            s["transcripts"] = {f"/z/{i:03d}": [1, 1000 + i] for i in range(200)}
+        path = self.transcript("claude-opus-5-6", 10)  # sorts before every /z path in the saved state
+        self.stop("tierwise:reviewer", path)
+        self.stop("tierwise:reviewer", self.transcript("claude-opus-5-6", 10))
+        kept = load_state(self.root)["transcripts"]
+        self.assertEqual(len(kept), 200)
+        self.assertIn(path, kept)
+        self.assertNotIn("/z/000", kept)
+
+    def test_a_review_counts_from_its_report_not_from_the_stop(self):
+        self.start()
+        for when, expected in [("2026-01-02T03:04:05.500Z", 1767323045.5), (None, None), ("soon", None)]:
+            with self.subTest(when=when):
+                with locked_state(self.root) as s:
+                    s["task"]["reviews"] = {}
+                    s["transcripts"] = {}  # even with no stored read position
+                path = os.path.join(self.tmp, "report.jsonl")
+                with open(path, "w") as f:
+                    f.write(json.dumps({"type": "assistant", "timestamp": when, "message": {
+                        "model": "claude-opus-5-6", "content": [
+                            {"type": "tool_use", "name": "SubagentHandback", "input": {}}]}}) + "\n")
+                self.stop("tierwise:security-reviewer", path)
+                self.assertEqual(load_state(self.root)["task"]["reviews"].get("security"), expected)
 
     def test_two_forms_of_one_model_id_are_not_a_re_route(self):
         self.start()

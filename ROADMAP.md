@@ -14,6 +14,7 @@ Tierwise's aim: the quality of the strongest models where it matters, at a fract
 - Behaviour on plans without Fable access, and for API-key users.
 
 ## Done
+- 1.1.1: agents' output tokens are counted once, and a resumed reviewer's old report no longer counts as a new review.
 - 1.1.0: every Claude model priced and named by its version, Opus 5.6 and Sonnet 5.6 included.
 - 1.0.2: fixes and a full account of what runs on your machine.
 - 1.0.1: Tierwise never changes Claude Code's settings files.

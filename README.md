@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <img alt="Version 1.1.0" src="https://img.shields.io/badge/version-1.1.0-blue">
+  <img alt="Version 1.1.1" src="https://img.shields.io/badge/version-1.1.1-blue">
   <img alt="Platform: Ubuntu" src="https://img.shields.io/badge/platform-Ubuntu-E95420?logo=ubuntu&logoColor=white">
   <img alt="Claude Code 2.1.299+" src="https://img.shields.io/badge/Claude%20Code-2.1.299%2B-orange">
   <img alt="Python 3.8+" src="https://img.shields.io/badge/python-3.8%2B-informational">

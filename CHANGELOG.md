@@ -2,6 +2,12 @@
 
 All notable changes to Tierwise are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-24
+
+### Fixed
+- The ledger and the weekly Fable tally count each response's output tokens once. Before, a response with several content blocks was counted once per block, so the `caps.fableWeeklyOutputTokensWarn` warning came too early. Costs were not affected.
+- A resumed agent counts only for what it did since it last stopped. Before, its earlier output was added to the weekly Fable tally again, and a reviewer resumed without delivering a new report was recorded as having reviewed the current code.
+
 ## [1.1.0] - 2026-12-24
 
 ### Added
@@ -56,7 +62,8 @@ First public release.
 - Supported on Ubuntu 22.04 and 24.04 LTS, tested in CI with Python 3.8, 3.10 and 3.12. Developed with Claude Code 2.1.332.
 - macOS and Windows are not supported in this release.
 
-[1.1.0]: https://github.com/sharedptr61/tierwise/compare/v1.0.2...main
+[1.1.1]: https://github.com/sharedptr61/tierwise/releases/tag/v1.1.1
+[1.1.0]: https://github.com/sharedptr61/tierwise/commit/d1c1728c83ec94684713d81358924be5594d3fc2
 [1.0.2]: https://github.com/sharedptr61/tierwise/releases/tag/v1.0.2
 [1.0.1]: https://github.com/sharedptr61/tierwise/releases/tag/v1.0.1
 [1.0.0]: https://github.com/sharedptr61/tierwise/releases/tag/v1.0.0

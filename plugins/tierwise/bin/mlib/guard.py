@@ -11,6 +11,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime
 
 from .common import (EFFORTS, git_root, ledger, main_root, load_config, load_state, locked_state, max_effort, mdir,
                      short, task_active, tier_at_least, week_key)
@@ -303,16 +304,34 @@ def clean_model_id(model):
     return re.sub(r"[^\w.:/@\[\]-]", "?", str(model))[:200]
 
 
-def read_transcript(path):
-    """The model launched, the models that answered, output tokens, whether a report was handed back, and any error text, from a subagent transcript."""
-    info = {"launched": None, "models": [], "output": 0, "handback": False, "errors": []}
+def row_time(row):
+    """When a transcript row was written, in seconds since the epoch; None when it does not say."""
+    try:  # Python before 3.11 does not read the Z
+        return datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, AttributeError, ValueError):
+        return None
+
+
+def read_transcript(path, seen=0):
+    """The model launched, the models that answered, output tokens, whether a report was handed back, and any error text, from a subagent transcript.
+
+    `seen` is the size already read at the agent's last stop: a resumed agent keeps its transcript, and its earlier
+    output, report and errors must not count again. The models are those of the whole run."""
+    info = {"launched": None, "models": [], "output": 0, "handback": False, "reported": None, "errors": [], "end": seen}
+    counted = {}  # output tokens already counted, per response id
     try:
-        with open(path) as f:
+        with open(path, "rb") as f:
+            if seen > os.path.getsize(path):
+                seen = 0  # not the file that was read before
+            end = 0
             for line in f:
+                new = end >= seen
+                end += len(line)
                 try:
                     row = json.loads(line)
                 except ValueError:
                     continue
+                info["end"] = end  # a row still being written is read at the next stop
                 attached = row.get("attachment")
                 if not info["launched"] and isinstance(attached, dict) and attached.get("type") == "model":
                     launched = (attached.get("identity") or {}).get("modelId")
@@ -323,11 +342,16 @@ def read_transcript(path):
                 model = msg.get("model")
                 if model and model != "<synthetic>" and clean_model_id(model) not in info["models"]:
                     info["models"].append(clean_model_id(model))
-                info["output"] += (msg.get("usage") or {}).get("output_tokens", 0) or 0
-                for block in msg.get("content") or []:
+                # One row per content block, each repeating the response's usage: count a response once.
+                out, mid = (msg.get("usage") or {}).get("output_tokens", 0) or 0, msg.get("id")
+                if new:
+                    info["output"] += max(0, out - counted.get(mid, 0)) if mid else out
+                if mid:
+                    counted[mid] = max(out, counted.get(mid, 0))
+                for block in (msg.get("content") or []) if new else []:
                     if isinstance(block, dict) and block.get("type") == "tool_use" and \
                             block.get("name") == "SubagentHandback":
-                        info["handback"] = True
+                        info["handback"], info["reported"] = True, row_time(row)
                     if isinstance(block, dict) and block.get("type") == "text" and row.get("isApiErrorMessage"):
                         info["errors"].append(block.get("text", "")[:300])
     except OSError:
@@ -377,12 +401,17 @@ def subagent_stop(inp):
     if not root or not os.path.isdir(os.path.join(root, ".tierwise")):
         return None
     name = short(agent)
-    info = read_transcript(inp.get("agent_transcript_path") or "")
+    path = inp.get("agent_transcript_path") or ""
+    info = read_transcript(path, (load_state(root).get("transcripts") or {}).get(path, [0])[0])
     effort = (inp.get("effort") or {}).get("level") if isinstance(inp.get("effort"), dict) else inp.get("effort")
     fable_out = info["output"] if any("fable" in m for m in info["models"]) else 0
     message = None
     cfg = load_config(root)
     with locked_state(root) as s:
+        read = s.setdefault("transcripts", {})
+        read[path] = [info["end"], time.time()]
+        for old in sorted(read, key=lambda p: read[p][1])[:-200]:  # the state file does not keep insertion order
+            del read[old]
         if name == "builder":
             inflight = s.setdefault("inflight", {})
             inflight["builder"] = max(0, inflight.get("builder", 0) - 1)
@@ -401,8 +430,10 @@ def subagent_stop(inp):
             fab["exhausted"] = week_key()
             message = (f"tierwise: {name} stopped on a Fable limit. The next {name} spawn runs on "
                        f"{cfg['planner'].get('fallbackModel', 'opus')} and the ledger records it.")
-        if info["handback"] and name in REVIEW_KIND and task_active(s):
-            s["task"].setdefault("reviews", {})[REVIEW_KIND[name]] = time.time()
+        if info["reported"] and name in REVIEW_KIND and task_active(s):
+            # The report's own time: code changed after it was not reviewed, however late the agent stops.
+            reviews, kind = s["task"].setdefault("reviews", {}), REVIEW_KIND[name]
+            reviews[kind] = max(reviews.get(kind) or 0, info["reported"])
         if name == "planner" and info["handback"] and task_active(s):
             plans = sorted((os.path.join(root, ".tierwise", "plans", p) for p in
                             os.listdir(os.path.join(root, ".tierwise", "plans")) if p.endswith(".md")),
