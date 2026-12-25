@@ -2,7 +2,7 @@ import unittest
 
 from helpers import RepoTest  # noqa: F401  (sets sys.path)
 from mlib.common import default_config
-from mlib.route import named_paths, route, rule_class
+from mlib.route import named_paths, prompt_tier, route, rule_class
 
 CFG = default_config()
 
@@ -88,7 +88,9 @@ class Rules(unittest.TestCase):
         card = r("Fix the crash in app/core.py")["card"]
         self.assertIn("Use the Skill tool now, once each, for: tierwise:root-cause, tierwise:tdd. Load no other process skills.", card)
         feature = r("Add a CSV exporter to app/report.py")["card"]
-        self.assertIn("Load tierwise:orchestrate before you delegate or plan.", feature)
+        self.assertIn("Load tierwise:orchestrate before you plan or hand work to a builder", feature)
+        self.assertIn("Once a plan is written, load tierwise:execute.", feature)
+        self.assertNotIn("tierwise:execute", feature.split("Use the Skill tool now")[1].split(".")[0])
         self.assertIn("Ruling: no plan", feature)  # an R1 feature may skip the plan, on the record
         self.assertIn("Ruling: no plan", r("Add CSV export to reports: endpoint, service, and a button")["card"])  # R2
         r3 = r("Split the orders table and migrate the data")["card"]
@@ -132,6 +134,34 @@ class LiveRunRegressions(unittest.TestCase):
 
     def test_performance_regression_is_an_investigation(self):
         self.assertEqual(r("There is a performance regression in the export since Monday")["class"], "investigation")
+
+
+class RiskWords(unittest.TestCase):
+    """A word that only looks risky must not cost a plan and the highest review tier; a risky one always must."""
+
+    def test_words_that_only_look_risky(self):
+        for p in ("Add a CSV export to shop/export.py, then bring its commit into this checkout",
+                  "Run git checkout main, then add a CSV export to shop/export.py",
+                  "Merge the branch into this checkout, then add an export to shop/export.py"):
+            with self.subTest(p):
+                self.assertNotEqual(prompt_tier(p), "R3")
+
+    def test_risky_words_still_are(self):
+        for p in ("Add auth to app/api.py", "Fix the authorization check", "Fix authorisation", "Change the authority check",
+                  "Add OAuth", "Fix the authentication flow", "Only authorized users may export",
+                  "Add a coupon field to the checkout page", "Fix the checkout", "Refactor this checkout flow",
+                  "Refactor this checkout", "Fix the token refresh", "Count tokens that expired", "Rotate the access token",
+                  "Limit the token usage per API key", "Fix the author name and the login form",
+                  "git checkout main, then fix the payment form", "Integrate PayPal into the checkout.",
+                  "Integrate PayPal into this checkout.", "Add Apple Pay into the checkout",
+                  "Add a discount code field into the checkout", "Limit the reset token count per user",
+                  "Implement a limit on reset token usage: one per user", "Let only the author delete a comment",
+                  "Make sure only the author can edit or delete a comment", "Only let authors delete their own posts",
+                  "Allow co-authors to edit each other's drafts", "Show the delete button if the author name matches",
+                  "Check the author field against the current user before saving a post",
+                  "Implement revoking the oldest one when the token count per user exceeds five"):
+            with self.subTest(p):
+                self.assertEqual(prompt_tier(p), "R3")
 
 
 class Overrides(unittest.TestCase):

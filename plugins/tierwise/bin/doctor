@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""Check that Tierwise can do its work here: versions, hooks, configuration, models, test commands and scanners.
+
+  doctor             read-only checks; free, nothing is run
+  doctor --run       also runs the project's own check commands from .claude/tierwise.json
+  doctor --models    also sends each model one tiny request (all four together: about $0.01 at list prices)
+  doctor --json      the same as data
+
+Exit 1 when there is a problem. It changes nothing and installs nothing.
+"""
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mlib import doctor  # noqa: E402
+from mlib.common import main_root  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--run", action="store_true")
+    ap.add_argument("--models", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    rows = doctor.examine(main_root(os.getcwd()), a.run, a.models)
+    print(json.dumps(rows, indent=2) if a.json else doctor.report(rows))
+    return 1 if any(r["level"] == "fail" for r in rows) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -86,6 +86,21 @@ Working days are 8 hours. Each user saves their own time; the totals add up time
 
 **What "waiting time" is.** It is how long the user waits for the agents to finish. It is not the sum of every agent's working time, and it does not include time spent writing requests or reviewing results, which was not measured and is assumed to be the same with and without Tierwise.
 
+## Small tasks
+
+A separate check on 25 December 2026, with Claude Code 2.1.358 and Opus 5.6: three small coding tasks from [`evals/tasks/`](../evals/tasks/), each done in a fresh headless session with plain Opus and with Tierwise 1.2.0. Costs are Claude Code's own figures. The raw data of these runs is not published.
+
+| Task | Plain Opus | Tierwise |
+| --- | ---: | ---: |
+| `notify-config` (refactor) | 8/8, $0.21, 0.3 min | 8/8, $0.47, 0.9 min |
+| `pricing-stale` (bug fix) | 5/5, $0.20, 0.3 min | 5/5, $0.63, 0.9 min |
+| `shop-export` (feature) | 8/8, $0.25, 0.5 min | 8/8, $0.47, 0.9 min |
+| **Total** | **21/21, $0.67, 1.1 min** | **21/21, $1.56, 2.7 min** |
+
+**On small tasks Tierwise costs about 2.3 times as much as plain Opus and takes about 2.5 times as long, with the same test results.** Nothing in them is large enough to hand to a cheaper model. The extra cost is one or two independent reviews and Tierwise's instructions. Three earlier builds the same day cost $1.65, $1.74 and $1.51 on the same tasks. This is one run per task and side, so differences of 10–20% between builds are within the noise.
+
+Using the whole process on such a task costs more still. With a separate plan (Opus), a builder (Sonnet) and a review, `shop-export` cost $1.19 and took 3.0 minutes, and passed the same 8 hidden tests.
+
 ## What the results show, and what they do not
 
 **Supported by the data:**
@@ -96,13 +111,15 @@ Working days are 8 hours. Each user saves their own time; the totals add up time
 - The top-scoring build in the panel was a Tierwise run: first with the Opus judge, second with the Fable judge, no important defects.
 
 **Not supported, or still a gap:**
+- Tierwise does not save money on small tasks (see above).
+- The saving against all-Opus is small: 0.4%, 7.1% and 12.9% in the three runs, against a single all-Opus run.
 - Tierwise's research scored below all-Fable (83.7 vs 91.0), mainly on breadth of sources.
 - Tierwise's build quality varied between runs. Two of the three scored below all-Opus, with 5 and 4 important defects between the two judges, mostly in how the secret scan reads its settings. Tierwise is not equal to all-Opus on every build.
 
 **Limits of the evaluation:**
 - Three Tierwise runs and one run each of all-Opus and all-Fable is a small sample.
 - The evaluation ran on Linux with Claude Code 2.1.332. Tierwise is supported on Ubuntu.
-- Opus 5.6 and Sonnet 5.6 came out later, at the same list prices. Quality, speed and tokens per job on them have not been measured.
+- Opus 5.6 and Sonnet 5.6 came out later, at the same list prices. The two large jobs have not been repeated on them; only the small tasks above ran on Opus 5.6.
 - All-Opus and all-Fable ran on 26 November 2026, Tierwise on 27 November, with the same scripts and prompts.
 - The judging panel held six outputs per stage: the five here, plus one from an earlier Tierwise configuration (not reported).
 - These runs measure Tierwise's model routing in multi-agent workflows. They do not exercise the plugin's hooks or check gate in an interactive session.
@@ -116,4 +133,4 @@ Working days are 8 hours. Each user saves their own time; the totals add up time
 - [`docs/assets/make_charts.py`](assets/make_charts.py): redraws every chart and prints the savings arithmetic from that file.
 - [`evals/workflow-arms/hidden_acceptance.py`](../evals/workflow-arms/hidden_acceptance.py) `<plugin dir>`: the hidden test suite.
 - [`evals/workflow-arms/workflows/`](../evals/workflow-arms/workflows/): the two Claude Code workflow scripts, runnable with the Workflow tool against your own copy of the starting code.
-- [`evals/run_pilot.py`](../evals/run_pilot.py): a separate small-task harness that runs Claude Code headless, with and without Tierwise, on three tasks with hidden tests.
+- [`evals/run_pilot.py`](../evals/run_pilot.py): the small-task harness, which runs Claude Code headless, with and without Tierwise, on three tasks with hidden tests. If Tierwise is installed for your user, switch it off in the project settings of each run, or the plain side loads it too.

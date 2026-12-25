@@ -9,7 +9,7 @@ import tempfile
 import time
 import traceback
 
-from .common import git, glob_match, load_config, mdir, run, tier_at_least
+from .common import git, glob_match, load_config, mdir, run, shown, tier_at_least
 
 # ---------------------------------------------------------------- file kinds
 
@@ -214,7 +214,10 @@ def _secret_rules(cfg):
     rules = [(name, rx, None) for name, rx in SECRET_PATTERNS]
     errors = []
     user = (cfg or {}).get("secrets")
-    for rule in (user.get("rules") or []) if isinstance(user, dict) else []:
+    given = (user.get("rules") or []) if isinstance(user, dict) else []
+    if not isinstance(given, list):
+        given, errors = [], ["secrets config: rules must be a list"]
+    for rule in given:
         try:
             min_entropy = rule.get("minEntropy")
             if min_entropy is not None:
@@ -233,12 +236,16 @@ def _secret_allow(cfg):
     allow = user.get("allow") if isinstance(user, dict) else None
     allow = allow if isinstance(allow, dict) else {}
     regexes, errors = [], []
-    for pattern in allow.get("regexes") or []:
+    given = {k: allow.get(k) or [] for k in ("regexes", "paths")}
+    for k in [k for k, v in given.items() if not isinstance(v, list)]:
+        given[k] = []
+        errors.append(f"secrets config: allow.{k} must be a list")
+    for pattern in given["regexes"]:
         try:
             regexes.append(re.compile(pattern))
         except (TypeError, re.error) as e:
             errors.append(f"secrets config: bad allow regex {pattern!r}: {e}")
-    return list(allow.get("paths") or []), regexes, errors
+    return given["paths"], regexes, errors
 
 
 def _is_secret(name, m, min_entropy):
@@ -246,6 +253,19 @@ def _is_secret(name, m, min_entropy):
     if name == "assigned-secret":
         return not _PLACEHOLDER.search(value) and entropy(value) >= ASSIGNED_MIN_ENTROPY
     return min_entropy is None or entropy(value) >= float(min_entropy)
+
+
+_KEY_BLOCK = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----|"
+                        r"(?:\s*[A-Za-z0-9+/=]{16,})*)")
+
+
+def mask_secrets(text, cfg=None):
+    """The text with each credential the secret scan knows replaced by a note, for what Tierwise writes to disk."""
+    text = _KEY_BLOCK.sub("[removed by Tierwise: private-key]", text or "")
+    for name, rx, min_entropy in _secret_rules(cfg)[0]:
+        text = rx.sub(lambda m: f"[removed by Tierwise: {name}]" if m.group(0) and _is_secret(name, m, min_entropy)
+                      else m.group(0), text)
+    return text
 
 
 def scan_secrets(root, base, files, cfg=None, allowed=None):
@@ -261,13 +281,19 @@ def scan_secrets(root, base, files, cfg=None, allowed=None):
     findings += errors
     added = {}
     if base:
-        code, out, _ = git(root, "diff", "-U0", "--no-color", base, "--", *files, timeout=60)
-        current = None
-        for line in out.splitlines():
-            if line.startswith("+++ "):
-                current = line[6:] if line.startswith("+++ b/") else None
+        code, out, _ = git(root, "diff", "-U0", "--no-color", base, "--", *files, timeout=60,
+                           errors="surrogateescape", raw=True)
+        current, in_hunk = None, False
+        for line in out.split("\n"):  # only git's own line ends: added text may hold any other kind
+            if line.startswith("diff --git "):
+                current, in_hunk = None, False
+            elif line.startswith("@@ "):
+                in_hunk = True
+            elif not in_hunk:  # inside a hunk, "+++ b/x" is an added line that starts with "++ b/x"
+                if line.startswith("+++ b/"):
+                    current = line[6:]
             elif line.startswith("+") and current:
-                added.setdefault(current, []).append(line[1:])
+                added.setdefault(current, []).extend(line[1:].splitlines() or [""])
     for f in files:
         if f not in added:
             p = os.path.join(root, f)
@@ -284,7 +310,7 @@ def scan_secrets(root, base, files, cfg=None, allowed=None):
                 hits = [m for m in rx.finditer(line) if _is_secret(name, m, min_entropy)]
                 if not hits:
                     continue
-                hit = f"{f}: {name} (added line {i})"
+                hit = f"{shown(f)}: {name} (added line {i})"
                 if path_ok or all(any(r.search(m.group(0)) for r in allow_regexes) for m in hits):
                     if allowed is not None:
                         allowed.append(f"allowed: {hit}")
@@ -374,7 +400,7 @@ def syntax_check(root, files, cfg=None):
             m = re.search(r"line (\d+)", str(e))
             line, msg = int(m.group(1)) if m else 1, str(e) or type(e).__name__
         if msg:
-            broken.append(f"{f}:{line}: {msg}")
+            broken.append(f"{shown(f)}:{line}: {msg}")
     return broken, checked
 
 
@@ -400,8 +426,10 @@ def digest(text, limit=25):
 
 
 def _changed_env(files, limit=120_000):
-    """TIERWISE_CHANGED_FILES for check commands: newline-separated relative paths, kept under the OS limit."""
-    text = "\n".join(files)
+    """TIERWISE_CHANGED_FILES for check commands: newline-separated relative paths, kept under the OS limit.
+
+    A name with a line break is quoted, so that it stays one entry."""
+    text = "\n".join(map(shown, files))
     if len(text.encode()) <= limit:  # the OS limit is on bytes: non-ASCII paths take more than one each
         return text
     return text.encode()[:limit].decode(errors="ignore").rsplit("\n", 1)[0]
@@ -461,7 +489,7 @@ def run_selected(root, selected, base, files, timeout=300, log_root=None, cfg=No
                 out = out + ("\n" + err if err else "")
         except Exception as e:  # a crashing check is a failed check, never a gate that lets the change through
             code, out, builtin = 1, f"check {c['id']} crashed: {type(e).__name__}: {e}\n{traceback.format_exc()}", True
-        with open(log, "w") as f:
+        with open(log, "w", errors="backslashreplace") as f:
             f.write(f"$ {c['cmd']}\n{out}\n[exit {code}]\n")
         shown = "\n".join(ln[:300] for ln in out.splitlines()[:25]) if builtin else digest(out)
         results.append({**c, "status": "pass" if code == 0 else "fail", "exit": code, "log": os.path.relpath(log, log_root),

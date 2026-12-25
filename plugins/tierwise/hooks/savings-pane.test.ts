@@ -24,7 +24,7 @@ test('the pane shows the session measured and against both baselines, on every s
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /^Measured: \$1\.30/ }))?.text).toBe('Measured: $1.30 · 364K tokens · 12 requests')
-    expect((await ui.find({ type: 'Text', text: /all-Fable/ }))?.text).toBe('  all-Fable: $1.56–$1.62 → Tierwise saves 16–20%')
+    expect((await ui.find({ type: 'Text', text: /all-Fable/ }))?.text).toBe('  all-Fable 5.2        $1.56–$1.62  350K–692K  saves 16–20%')
     await ui.unmount()
   }
 })

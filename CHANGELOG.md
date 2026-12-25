@@ -2,6 +2,44 @@
 
 All notable changes to Tierwise are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-25
+
+### Added
+- `/tierwise:doctor` checks the setup and says how to fix what it finds: versions, hooks, the mod, `.claude/tierwise.json`, test commands that cannot start, missing scanners, and which models your account can use. It changes nothing. `bin/doctor` runs the same checks from a terminal.
+- `/tierwise-savings history` shows what Tierwise measured by week and by project, against all-Opus and all-Fable. `bin/savings` prints the same. The figures are kept in `~/.claude/tierwise/history/` on your computer, one small file per session.
+- When one of its agents is stopped by Claude's safeguards or a usage limit, Tierwise says so in plain words: who stopped it, that it is not a finding about your code, the request ID, and what to do next. When the session itself is stopped by the safeguards, a short notice says that it was not Tierwise.
+- The status line compares the session with all-Opus and all-Fable, your main model's family first. The savings panel sets Tierwise and both estimates side by side in a table: cost, tokens and result.
+- A builder is told, when it starts, which commit holds the task's code, how to bring its worktree there, and which files are not committed. Claude Code starts worktrees from the remote's default branch, so a builder could work without your unpushed commits.
+- `bin/check-compressed`: `/tierwise:compress-memory` now checks that code blocks, inline code, links and headings survived and that no number is new, before it replaces the file.
+
+### Fixed
+- Only an accepted review counts. Before, a reviewer whose report was refused, or that reported `partial`, `blocked` or `failed`, was recorded as having reviewed the code. A reviewer that did not finish is asked for once more; after that, or at a usage limit, the gate tells you instead of asking Claude to try again.
+- An agent that dies on an API error frees its place and is written to the ledger. Before, it left no trace, and a dead builder could count against the limit of three.
+- The reviewer sees your whole request, and what you added later in the task. Before, the review package cut it off after 200 characters, so reviewers could not check the rest.
+- The estimate no longer claims a saving on small tasks that a plain session would do for less. Its low end now leaves out Tierwise's own reviews, the principal's included, and a range that crosses zero is shown as "from 23% more to 10% less".
+- Without Fable access, the planner that takes over on Opus runs at the effort the card names, no longer always at `max`, and the failed start does not use up the task's one replan or one of its principal calls.
+- "Implement it" after a talk about a high-risk change keeps that change's risk tier. Before, the go-ahead started a normal-risk task, without the plan and the security review.
+- A five-hour usage limit no longer rules Fable out for the rest of the week.
+- In a session inside a linked git worktree, the review package holds the task's request and all its commits, and the planner's plan is recorded. Before, all three were missing.
+- `git checkout` and "bring the commit into this checkout" no longer rate a task as highest risk, as a shop's checkout does.
+- A setting of the wrong type in `.claude/tierwise.json` is reported, and the defaults are used, instead of stopping the hooks with an error.
+- File names outside ASCII (`ölçüm.py`) are no longer missed by the finish gate, the secret scan and the review package.
+- The secret scan reads all added text. Before, an added line starting with `++ `, or a carriage return, form feed or Unicode line separator inside a line, could hide a credential after it.
+- A file name with a line break or bytes that are not UTF-8 is checked, scanned and rated by risk like any other, and names and content in a review package cannot pose as its sections.
+- The review package shows every new file. Before, a new file was left out when its name appeared anywhere in the diff, and one over 200,000 bytes was left out without a word.
+- The review package refuses a base that is not a commit. Before, a mistyped or pruned base gave an empty diff to review.
+- A new symbolic link is named in the review package, not followed.
+- No saving is stated for a session that used a model Tierwise does not recognise, which counts as $0.
+
+### Changed
+- `tierwise:finish` never deletes files that were never committed, treats no answer as "keep", and lists deferred findings in the pull request.
+- `tierwise:execute` starts a branch before the first commit on `main` or `master`, unless you asked for the work there, and runs the plan's closing checks before the final review.
+- Small tasks use fewer instructions: `tierwise:execute` is loaded only once a plan exists, and `tierwise:orchestrate` only before planning or handing out work. The reviews themselves are the same.
+- `.tierwise/` is readable only by you, and credentials the secret scan recognises are removed from requests before they are stored there.
+- A reviewer that finds nothing, or only minor points, puts its verdict in its report and writes no separate file.
+- `tierwise:brainstorm` proposes a design in its first message, does not ask for a purpose that is evident, and takes a change shown whole in one message as its own design.
+- Plans name the function or section to change instead of line numbers. Reviewers try the values just below and just above every limit. Builders never change global git configuration. A scout's "No match" is checked once before it is relied on.
+
 ## [1.1.1] - 2026-12-24
 
 ### Fixed
@@ -62,6 +100,7 @@ First public release.
 - Supported on Ubuntu 22.04 and 24.04 LTS, tested in CI with Python 3.8, 3.10 and 3.12. Developed with Claude Code 2.1.332.
 - macOS and Windows are not supported in this release.
 
+[1.2.0]: https://github.com/sharedptr61/tierwise/releases/tag/v1.2.0
 [1.1.1]: https://github.com/sharedptr61/tierwise/releases/tag/v1.1.1
 [1.1.0]: https://github.com/sharedptr61/tierwise/commit/d1c1728c83ec94684713d81358924be5594d3fc2
 [1.0.2]: https://github.com/sharedptr61/tierwise/releases/tag/v1.0.2

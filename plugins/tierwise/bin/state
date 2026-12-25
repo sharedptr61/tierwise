@@ -19,13 +19,13 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mlib import checks as C  # noqa: E402
-from mlib.common import (main_root, emit, ensure_layout, git_root, hook_input, ledger, load_state, locked_state, mdir,  # noqa
+from mlib.common import (main_root, emit, ensure_layout, hook_input, ledger, load_state, locked_state, mdir,  # noqa
                          now_iso, task_active)
-from mlib.flow import ensure_config  # noqa: E402
+from mlib.flow import REVIEW_AGENT, ensure_config  # noqa: E402
 
 
 def need_root(cwd="."):
-    root = git_root(cwd)
+    root = main_root(cwd)  # where the hooks keep the state, also for a session in a linked worktree
     if not root:
         print("state: not inside a git repository", file=sys.stderr)
         sys.exit(2)
@@ -99,11 +99,15 @@ def main(argv):
                 s["task"]["closed"] = now_iso()
                 ledger(root, f"task {s['task']['id']} closed")
     elif cmd == "record-review":
+        if len(args) != 1 or args[0] not in REVIEW_AGENT:
+            print(f"state: record-review takes one of {', '.join(REVIEW_AGENT)}", file=sys.stderr)
+            return 2
         with locked_state(root) as s:
             if not task_active(s):
                 print("state: no active task", file=sys.stderr)
                 return 1
             s["task"].setdefault("reviews", {})[args[0]] = time.time()
+            (s["task"].get("reviewNotes") or {}).pop(args[0], None)
         ledger(root, f"review recorded by hand: {args[0]}")
     elif cmd == "ledger":
         ensure_layout(root)

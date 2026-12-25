@@ -33,38 +33,48 @@ Without the mod (hooks only), a `UserPromptSubmit` hook adds the same card from 
 | Session start, resume, compaction | `state hook session-start` | Points the session back at an open task in `.tierwise/state.json` |
 | Each prompt | `classify-risk --hook` | Classifies the prompt and adds the routing card; on the first code task it creates `.claude/tierwise.json` and `.tierwise/` |
 | Before an agent starts | `guard-spawn pre-agent` | Checks the agent's model, effort, caps and budget; refuses a start that breaks them, with the reason |
+| When a builder starts | `guard-spawn subagent-start` | Tells it which commit holds the task's code, how to bring its worktree there, and which files are not committed |
 | Before a file edit | `guard-spawn pre-write` | Keeps the planner and read-only agents to their folders; at R3, holds edits until the plan exists |
 | Before an agent reports back | `guard-spawn pre-handback` | Checks the report has its five fields |
 | Before a shell command | `guard-spawn pre-bash` | Stops read-only agents from running commands that change files or git state |
-| When an agent stops | `guard-spawn subagent-stop` | Records in the ledger which model the agent ran on, and any review it completed |
+| When an agent stops | `guard-spawn subagent-stop` | Records in the ledger which model the agent ran on, and a review if its report was accepted and says `done` |
+| When an agent dies on an API error | `guard-spawn stop-failure` | Records why (Claude's safeguards, a usage limit, another error), so the gate can explain it |
 | When the session tries to finish | `run-checks --gate` | Runs the checks the change needs and can block finishing while they fail (see below) |
 | Before compaction, after a model switch | `state hook ...` | Records task state |
 
 **Commands the gate runs.** `git` (to find what changed), Python's own parser and `node --check` (when node is installed) for the syntax check, and the check commands in your project's `.claude/tierwise.json`: tests, linters, type checkers and scanners. Those are auto-detected on first use and shown to you to confirm; Tierwise never installs anything.
 
 **The mod** (`hooks/register.js`, runs inside Claude Code only after you approve it):
-- runs `python3 bin/classify-risk --mod` with the prompt on its input, to route it, and `python3 bin/state ledger ...` at the end of a session, to write the session's cost line to the ledger;
+- runs `python3 bin/classify-risk --mod` with the prompt on its input, to route it, `python3 bin/state ledger ...` at the end of a session, to write the session's cost line to the ledger, and `python3 bin/savings` after each turn, to keep the savings history;
 - when the routing rules are unsure, asks your Claude Code session's classifier model (Haiku) for a one-word label for the prompt; like any Claude Code request, that goes to Anthropic, and nowhere else;
 - sets the main session's effort for each prompt;
 - reads `.tierwise/state.json`, and writes each task's measured cost to `.tierwise/usage.json`;
+- keeps the savings history in `~/.claude/tierwise/history/` (or under `CLAUDE_CONFIG_DIR`), one file per session: dates, project paths, token counts and costs, no prompts and no code, readable only by you;
 - keeps the session's cost tally in Claude Code's plugin state, and adds the `/tierwise-savings` command and panel.
+
+**`/tierwise:doctor`**, only when you run it, starts your check commands, once you have confirmed them in `.claude/tierwise.json`, and sends one tiny request per model alias to see which ones your account can use (less than $0.01 at list prices when measured).
+
+`.tierwise/state.json` and the review packages in `.tierwise/reports/` contain your request, up to 20,000 characters, and what you add during the task, so that reviewers can check the work against it. Credentials that the secret scan recognises are removed first; it cannot recognise every kind. `.tierwise/` is readable only by you.
 
 Nothing else is read, written or sent. Tierwise never changes Claude Code's settings files.
 
 ## What it saves, shown as you work
 
-Tierwise measures every request of the session, in the main session and in every subagent, from the usage the API reports, and prices it at list price for the model that served it. The status line keeps a running comparison against doing the same work on your main session's model alone:
+Tierwise measures every request of the session, in the main session and in every subagent, from the usage the API reports, and prices it at list price for the model that served it. The status line keeps a running comparison against doing the same work on Opus alone and on Fable alone, your main session's model first:
 
 ```
-tierwise $1.30 measured · all-Opus est. $0.81–$0.87 · costs 49–62% more
+Tierwise $0.47 measured · all-Opus est. $0.38–$0.52, from 23% more to 10% less · all-Fable est. $0.72–$0.97, saves 34–51%
 ```
 
-`/tierwise-savings` opens a panel with the measured cost and tokens by model version and by agent, the estimate for all-Opus and for all-Fable, and how the estimate is made. At the end of a session the totals go into `.tierwise/ledger.md`.
+`/tierwise-savings` opens a panel with the measured cost and tokens by model version and by agent, a table that sets Tierwise beside all-Opus and all-Fable (cost, tokens, result), and how the estimate is made. At the end of a session the totals go into `.tierwise/ledger.md`.
+
+`/tierwise-savings history` adds up all recorded sessions by week and by project. It shows 8 weeks unless you add `--weeks N`; `--project NAME` shows one project. Recording starts with version 1.2.0; earlier sessions are not in it.
 
 - **Measured** figures are exact for the session's usage at list price (checked against Claude Code's own totals). On a subscription they show usage of your plan's limits in dollars, not a bill.
-- **Estimated** figures are a range for one model doing everything Tierwise did, reviews included, in one session. The low end reprices the same tokens without each subagent's start-up context; the high end adds what one growing session re-reads. A model's different thinking length, retries and success rate are not modelled. Each estimate uses the version of that family your main session was running at the time, or the family's current version if it was on another family.
-- A version missing from the price list is priced as its family's current version, and a model Tierwise does not recognise counts as $0; the panel says so in both cases. Fast mode costs double but is counted at the standard price.
-- A loss is shown as a loss. The example above is real: a Fable plan made that session cost more than all-Opus, and 16–20% less than all-Fable.
+- **Estimated** figures are a range for one model doing the work in one session. The low end reprices the same tokens without each subagent's start-up context and without Tierwise's reviews, which a plain session would not run; the high end includes the reviews and adds what one growing session re-reads. On small tasks a plain session costs less than the low end, because it also skips Tierwise's instructions: the task in the example above cost $0.21 with plain Opus. A model's different thinking length, retries and success rate are not modelled. Each estimate uses the version of that family your main session was running at the time, or the family's current version if it was on another family.
+- A version missing from the price list is priced as its family's current version, and the panel says so. A model Tierwise does not recognise counts as $0, so no saving is stated for that session. Fast mode costs double but is counted at the standard price.
+- Speed and quality are not measured in a session. The [published evaluation](https://github.com/sharedptr61/tierwise/blob/main/docs/evaluation.md) compares both, on the 5.5 models.
+- A loss is shown as a loss. The example above is a real small task. Tierwise pays off on larger work, where agents on cheaper models take a real share, and against Fable; on quick edits plain Opus is cheaper ([measurements](https://github.com/sharedptr61/tierwise/blob/main/docs/evaluation.md#small-tasks)).
 
 ## Install
 
@@ -110,7 +120,7 @@ Tierwise needs no other plugin. It ships its own process skills, loaded only whe
 | `tierwise:finish` | Merging, opening a pull request for, or keeping a finished branch |
 | `tierwise:amend`, `tierwise:debug` | Changing a plan locally; the first rung of the debugging ladder (both raise effort to high) |
 
-You can also run these yourself: `/tierwise:terse` (terse replies until "normal mode"), `/tierwise:commit-message`, `/tierwise:debt` (lists `shortcut:` comments), `/tierwise:compress-memory <file>` (shortens a CLAUDE.md in this session, with a backup).
+You can also run these yourself: `/tierwise:doctor` (checks the setup and says how to fix what it finds), `/tierwise:terse` (terse replies until "normal mode"), `/tierwise:commit-message`, `/tierwise:debt` (lists `shortcut:` comments), `/tierwise:compress-memory <file>` (shortens a CLAUDE.md in this session, with a backup).
 
 ### Recommended companion
 
@@ -146,7 +156,10 @@ All in `bin/`, Python standard library only, usable by hand from a project direc
 | `select-checks` | the checks the current change needs |
 | `run-checks [--only a,b]` | run them now; digest plus full logs |
 | `red-green --cmd "…" --tests f` | the regression test fails on the base and passes now |
-| `review-package` | diff + spec + check results for a reviewer, no author reasoning |
+| `review-package` | diff + spec + check results for a reviewer, no author reasoning; refuses a base that is not a commit |
+| `doctor [--run] [--models] [--json]` | the setup check; `--run` also runs your check commands, `--models` also asks each model for one word |
+| `savings [--weeks N] [--project NAME] [--json]` | the savings history by week and by project |
+| `check-compressed` | compares a shortened memory file with its original: code, links, headings, new numbers |
 | `state show\|set\|close\|ledger\|decision\|record-review\|detect` | task state and ledger |
 | `guard-spawn` | the subagent hooks |
 

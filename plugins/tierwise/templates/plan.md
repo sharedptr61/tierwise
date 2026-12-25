@@ -33,7 +33,7 @@ STRIDE per new or changed trust boundary (spoofing, tampering, repudiation, info
 ### Unit 1: <name>
 
 - **Route:** resident | builder | builder(haiku) | builder(opus)
-- **Files:** create `path/a.py`; modify `path/b.py:40-80`; test `tests/test_a.py` (no other parallel unit touches these)
+- **Files:** create `path/a.py`; modify `path/b.py` (the function or section that changes); test `tests/test_a.py` (no other parallel unit touches these)
 - **Interfaces:** consumes `<signature from unit N>`; produces `<exact signature>`
 - **Behaviour:** what it does, including edge cases
 - **Tests:** `test_name`: what it asserts (written first)

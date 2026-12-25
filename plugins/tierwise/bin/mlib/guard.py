@@ -5,6 +5,9 @@ pre_write      PreToolUse on Write/Edit inside tierwise agents: planner writes o
 pre_handback   PreToolUse on SubagentHandback: the report contract.
 subagent_stop  SubagentStop: log the model that actually ran, tally Fable output, record reviews, detect a
                planner that hit the Fable limit.
+stop_failure   StopFailure: the same for an agent that safeguards, a usage limit or an API error ended; Claude Code
+               raises no SubagentStop then.
+subagent_start SubagentStart: tell an isolated agent which commit holds the task's code.
 Each returns the hook's JSON output, or None for no output.
 """
 import json
@@ -13,9 +16,9 @@ import re
 import time
 from datetime import datetime
 
-from .common import (EFFORTS, git_root, ledger, main_root, load_config, load_state, locked_state, max_effort, mdir,
-                     short, task_active, tier_at_least, week_key)
-from .flow import REVIEW_EFFORT
+from .common import (EFFORTS, changed_files, git, git_root, ledger, load_config, load_state, locked_state, main_root,
+                     max_effort, mdir, short, task_active, tier_at_least, untracked, week_key)
+from .flow import LIMIT_TEXT, REVIEW_EFFORT, failure
 
 POLICY = {
     "scout": {"models": ["haiku"], "efforts": ["low", "medium"], "writes": ".tierwise/reports/"},
@@ -82,6 +85,9 @@ def pre_agent(inp):
     caller = inp.get("agent_type") or ""
     root = main_root(inp.get("cwd") or ".")
     state = load_state(root) if root else {}
+    if root and not caller:
+        collect_failed(root, inp)  # a dead builder must not hold a slot, nor a planner without credits be tried again
+        state = load_state(root)
     active = task_active(state)
 
     if caller.startswith("tierwise:"):
@@ -129,8 +135,6 @@ def pre_agent(inp):
     if name in ("planner", "principal") and model in (None, "fable") and _fable_exhausted(state):
         updates["model"] = cfg["planner"].get("fallbackModel", "opus")
         notes.append(f"Fable limit reached this week; {name} runs on {updates['model']} instead")
-        if name == "planner":
-            updates["effort"] = "max"
     elif model and model not in pol["models"]:
         return deny(f"{name} runs on {' or '.join(pol['models'])}, not {model}.")
     if name == "builder":
@@ -183,10 +187,61 @@ def pre_agent(inp):
             c[name] = c.get(name, 0) + 1
             if name == "builder":
                 s.setdefault("inflight", {})["builder"] = s.get("inflight", {}).get("builder", 0) + 1
+    if name in ISOLATED and root and os.path.isdir(os.path.join(root, ".tierwise")):
+        # The checkout this session works in, which may itself be a linked worktree: see subagent_start.
+        source = git_root(inp.get("cwd") or ".") if name == "builder" or ti.get("isolation") == "worktree" else None
+        with locked_state(root) as s:
+            s.setdefault("spawnedFrom", {})[name] = source
     if root:
         ledger(root, f"spawn {target} model={updates.get('model', model or 'pinned')} "
                      f"effort={updates.get('effort', effort or 'pinned')}{' · ' + '; '.join(notes) if notes else ''}")
     return rewrite(ti, updates, "; ".join(notes) or "input adjusted") if updates else None
+
+
+ISOLATED = ("builder", "debugger")  # agents that work, or may be asked to work, in a git worktree of their own
+
+
+def start_note(source):
+    """What an agent in a new worktree must know about the code in `source`; None without a commit there."""
+    code, out, _ = git(source, "rev-parse", "--verify", "HEAD")
+    if code != 0:
+        return None
+    head, new = out.strip(), untracked(source)
+    changed = changed_files(source, head, new)
+    dirty = changed + [f for f in changed_files(source, head) if f not in changed]  # old copies matter most
+    lines = [
+        f"[tierwise] The task's code is commit {head}, checked out in {source}. Claude Code may have started your "
+        "worktree from the remote's default branch, which lacks commits that were not pushed. If you have already "
+        "committed in this worktree, skip this. Otherwise run this in your worktree before your first change:",
+        f"git merge --ff-only {head}",
+        "- It fast-forwards or says \"Already up to date\": go on.",
+        "- It refuses because the branches diverged: your branch is new, so nothing is lost by moving it. With no "
+        f"changes of your own, run `git switch -C <your branch> {head}`.",
+        "- Anything else, or that fails too: report `blocked` with the output. Never use `reset --hard` or force.",
+    ]
+    if dirty:
+        more = f" and {len(dirty) - 10} more" if len(dirty) > 10 else ""
+        lines.append(f"Not committed there, so missing from your worktree: {', '.join(map(repr, dirty[:10]))}{more}. "
+                     "If your unit needs one of them, report `blocked` and name it.")
+    return "\n".join(lines)
+
+
+def subagent_start(inp):
+    agent = inp.get("agent_type") or ""
+    name = short(agent)
+    if not agent.startswith("tierwise:") or name not in ISOLATED:
+        return None
+    try:
+        root = main_root(inp.get("cwd") or ".")
+        if not root:
+            return None
+        source = (load_state(root).get("spawnedFrom") or {}).get(name)
+        if not source or not os.path.isdir(source):
+            source = root if name == "builder" else None
+        text = start_note(source) if source else None
+    except Exception:  # a missing note must never stop an agent
+        return None
+    return {"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": text}} if text else None
 
 
 def suggest_agent(tool_input):
@@ -267,6 +322,12 @@ def pre_bash(inp):
     return None
 
 
+def report_status(message):
+    """The first word of a report's STATUS line, in lower case; "" when there is none."""
+    m = re.search(r"(?m)^\s*\**STATUS\**\s*:[\s*]*([A-Za-z]*)", message or "")
+    return m.group(1).lower() if m else ""
+
+
 def check_report(message):
     """Problems with a hand-back report, or [] when it meets the contract."""
     problems = []
@@ -278,7 +339,7 @@ def check_report(message):
     absent = [f for f in REPORT_FIELDS if f not in fields]
     if absent:
         problems.append(f"missing field(s): {', '.join(absent)}")
-    status = fields.get("STATUS", "").split()[0].lower().strip(".") if fields.get("STATUS") else ""
+    status = report_status(message)
     if "STATUS" in fields and status not in STATUSES:
         problems.append(f"STATUS must start with one of {', '.join(sorted(STATUSES))}")
     if len(message or "") > MAX_REPORT_CHARS:
@@ -313,11 +374,16 @@ def row_time(row):
 
 
 def read_transcript(path, seen=0):
-    """The model launched, the models that answered, output tokens, whether a report was handed back, and any error text, from a subagent transcript.
+    """What a subagent's transcript says: the model launched, the models that answered, output tokens, its report and any errors.
+
+    `handback` means a report that Claude Code accepted, `status` its first word and `reported` when it was sent. A hook
+    can refuse a report; `refused` counts those. `error` is the message the run ended on, None when it did not fail.
 
     `seen` is the size already read at the agent's last stop: a resumed agent keeps its transcript, and its earlier
     output, report and errors must not count again. The models are those of the whole run."""
-    info = {"launched": None, "models": [], "output": 0, "handback": False, "reported": None, "errors": [], "end": seen}
+    info = {"launched": None, "models": [], "output": 0, "handback": False, "reported": None, "errors": [], "end": seen,
+            "status": "", "refused": 0, "error": None, "responses": 0}
+    waiting = {}  # reports sent, until Claude Code's answer to the call
     counted = {}  # output tokens already counted, per response id
     try:
         with open(path, "rb") as f:
@@ -337,11 +403,23 @@ def read_transcript(path, seen=0):
                     launched = (attached.get("identity") or {}).get("modelId")
                     info["launched"] = clean_model_id(launched) if launched else None
                 msg = row.get("message") or {}
-                if row.get("type") != "assistant" or not isinstance(msg, dict):
+                if not isinstance(msg, dict):
+                    continue
+                if row.get("type") == "user":
+                    for block in msg.get("content") if isinstance(msg.get("content"), list) else []:
+                        sent = waiting.pop(block.get("tool_use_id"), None) if isinstance(block, dict) else None
+                        if sent and (block.get("is_error") or re.search(r'"success\\*":\s*false', json.dumps(block))):
+                            info["refused"] += 1
+                        elif sent:
+                            info.update(sent)
+                if row.get("type") != "assistant":
                     continue
                 model = msg.get("model")
-                if model and model != "<synthetic>" and clean_model_id(model) not in info["models"]:
-                    info["models"].append(clean_model_id(model))
+                if model and model != "<synthetic>":
+                    if clean_model_id(model) not in info["models"]:
+                        info["models"].append(clean_model_id(model))
+                    if new:
+                        info["error"], info["responses"] = None, info["responses"] + 1  # it went on after an error
                 # One row per content block, each repeating the response's usage: count a response once.
                 out, mid = (msg.get("usage") or {}).get("output_tokens", 0) or 0, msg.get("id")
                 if new:
@@ -351,15 +429,20 @@ def read_transcript(path, seen=0):
                 for block in (msg.get("content") or []) if new else []:
                     if isinstance(block, dict) and block.get("type") == "tool_use" and \
                             block.get("name") == "SubagentHandback":
-                        info["handback"], info["reported"] = True, row_time(row)
+                        message = (block.get("input") or {}).get("message", "")
+                        waiting[block.get("id")] = {"handback": True, "reported": row_time(row), "message": message,
+                                                    "status": report_status(message)}
                     if isinstance(block, dict) and block.get("type") == "text" and row.get("isApiErrorMessage"):
                         info["errors"].append(block.get("text", "")[:300])
+                        info["error"] = block.get("text", "")[:2000]
     except OSError:
         pass
+    for sent in waiting.values():  # no answer on record yet: judge the report as the hand-back hook would
+        if check_report(sent["message"]):
+            info["refused"] += 1
+        else:
+            info.update(sent)
     return info
-
-
-LIMIT_TEXT = re.compile(r"(?i)fable limit|usage credits|weekly limit|rate.?limit|limit reached")
 
 
 # The same reading of a model ID as MODEL in hooks/savings.js: family, major, minor; a date is not a version.
@@ -393,7 +476,58 @@ def model_notes(name, models, launched=None):
     return notes
 
 
-def subagent_stop(inp):
+def review_note(info, stopped):
+    """Why an agent's run left no review that counts."""
+    if stopped:
+        return stopped
+    if info["handback"]:
+        return {"text": f"it reported `{info['status'] or 'no status'}`, so the review is not finished"}
+    if info["refused"]:
+        return {"text": "its report was refused and never sent again in the required form"}
+    return {"text": "it ended without a report"}
+
+
+# Limits that keep Fable away for longer than a few hours; a five-hour or per-minute limit does not.
+FABLE_GONE = re.compile(r"(?i)fable (?:[\d.]+ )?(?:limit|requires)|usage credits|weekly limit")
+
+
+def stop_failure(inp):
+    """An agent that Claude Code ended on an error. The main session's own errors are Claude Code's to explain."""
+    agent_id, main = inp.get("agent_id") or "", inp.get("transcript_path") or ""
+    if not agent_id or not (inp.get("agent_type") or "").startswith("tierwise:"):
+        return None
+    own = f"agent-{agent_id}.jsonl"
+    path = main if os.path.basename(main) == own else os.path.join(os.path.splitext(main)[0], "subagents", own)
+    return subagent_stop({**inp, "agent_transcript_path": path},
+                         failed=failure(inp.get("last_assistant_message"), inp.get("error")))
+
+
+def collect_failed(root, inp):
+    """Take in agents that ended on an error without any hook saying so, from this session's agent transcripts."""
+    folder = os.path.join(os.path.splitext(inp.get("transcript_path") or "")[0], "subagents")
+    if not os.path.isdir(folder) or not os.path.isdir(mdir(root)):
+        return
+    read = load_state(root).get("transcripts") or {}
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        try:
+            if not name.endswith(".jsonl") or os.path.getsize(path) <= read.get(path, [0])[0]:
+                continue
+            with open(path[:-6] + ".meta.json") as f:
+                agent = json.load(f).get("agentType") or ""
+            with open(path, "rb") as f:
+                f.seek(max(0, os.path.getsize(path) - 100_000))
+                last = json.loads(f.read().splitlines()[-1])
+        except (OSError, ValueError, IndexError, AttributeError):
+            continue
+        if agent.startswith("tierwise:") and isinstance(last, dict) and last.get("isApiErrorMessage"):
+            info = read_transcript(path, read.get(path, [0])[0])
+            subagent_stop({"cwd": root, "agent_type": agent, "agent_transcript_path": path},
+                          failed={**failure(info["error"], last.get("error")), "at": row_time(last)})
+
+
+def subagent_stop(inp, failed=None):
+    """Take in an agent's end. `failed` says why Claude Code ended it, when it did (see failure())."""
     agent = inp.get("agent_type") or ""
     if not agent.startswith("tierwise:"):
         return None
@@ -402,14 +536,28 @@ def subagent_stop(inp):
         return None
     name = short(agent)
     path = inp.get("agent_transcript_path") or ""
-    info = read_transcript(path, (load_state(root).get("transcripts") or {}).get(path, [0])[0])
+    known = (load_state(root).get("transcripts") or {}).get(path, [0])
+    info = read_transcript(path, known[0])
+    if failed and len(known) > 2 and not info["responses"]:
+        with locked_state(root) as s:  # this end is on record: only its last row was written after the hook ran
+            s["transcripts"][path][0] = info["end"]
+        return None
+    if not failed and info["error"] and not info["handback"]:
+        failed = failure(info["error"])
     effort = (inp.get("effort") or {}).get("level") if isinstance(inp.get("effort"), dict) else inp.get("effort")
     fable_out = info["output"] if any("fable" in m for m in info["models"]) else 0
     message = None
     cfg = load_config(root)
+    at = (failed or {}).get("at") or time.time()
     with locked_state(root) as s:
         read = s.setdefault("transcripts", {})
-        read[path] = [info["end"], time.time()]
+        if read.get(path, [0])[0] != known[0]:
+            return None  # another hook took this end in after the state was read above
+        started = row_time({"timestamp": (s.get("task") or {}).get("started")}) if task_active(s) else None
+        if started and at < started - 1:  # the task's start has whole seconds
+            read[path] = [info["end"], time.time(), "failed"]
+            return None  # it belongs to an earlier task, and ended without any hook saying so
+        read[path] = [info["end"], time.time()] + (["failed"] if failed else [])
         for old in sorted(read, key=lambda p: read[p][1])[:-200]:  # the state file does not keep insertion order
             del read[old]
         if name == "builder":
@@ -425,19 +573,32 @@ def subagent_stop(inp):
         if before < warn_at <= fab["output"]:
             message = (f"tierwise: Fable output this week is {fab['output']:,} tokens, past the warning level "
                        f"({warn_at:,}). Plans may soon fall back to Opus.")
-        if name in ("planner", "principal") and not info["handback"] and \
-                LIMIT_TEXT.search(" ".join(info["errors"])):
-            fab["exhausted"] = week_key()
+        limited = LIMIT_TEXT.search(" ".join(info["errors"])) or (failed or {}).get("kind") == "limit"
+        if name in ("planner", "principal") and not info["handback"] and limited:
+            gone = FABLE_GONE.search(" ".join([*info["errors"], (failed or {}).get("text", "")]))
+            if gone and week_key(at) == week_key():
+                fab["exhausted"] = week_key()
+            counters = (s.get("task") or {}).get("counters") or {}
+            if counters.get(name):
+                counters[name] -= 1  # it did no work, so the call on the other model is not a replan or a second opinion
             message = (f"tierwise: {name} stopped on a Fable limit. The next {name} spawn runs on "
-                       f"{cfg['planner'].get('fallbackModel', 'opus')} and the ledger records it.")
-        if info["reported"] and name in REVIEW_KIND and task_active(s):
-            # The report's own time: code changed after it was not reviewed, however late the agent stops.
+                       f"{cfg['planner'].get('fallbackModel', 'opus')} and the ledger records it." if gone else
+                       f"tierwise: {name} stopped on a usage limit. Start it again when the limit resets.")
+        if name in REVIEW_KIND and task_active(s):
             reviews, kind = s["task"].setdefault("reviews", {}), REVIEW_KIND[name]
-            reviews[kind] = max(reviews.get(kind) or 0, info["reported"])
+            notes = s["task"].setdefault("reviewNotes", {})
+            if info["reported"] and info["status"] == "done":
+                # The report's own time: code changed after it was not reviewed, however late the agent stops.
+                reviews[kind] = max(reviews.get(kind) or 0, info["reported"])
+                notes.pop(kind, None)
+            else:
+                tries = (notes.get(kind) or {}).get("tries", []) + [at]
+                notes[kind] = {**review_note(info, failed), "at": at, "tries": tries, "times": len(tries)}
         if name == "planner" and info["handback"] and task_active(s):
-            plans = sorted((os.path.join(root, ".tierwise", "plans", p) for p in
-                            os.listdir(os.path.join(root, ".tierwise", "plans")) if p.endswith(".md")),
-                           key=os.path.getmtime)
+            # A session in a linked worktree has its planner write there, not in the main checkout.
+            folders = {os.path.join(r, ".tierwise", "plans") for r in (root, git_root(inp.get("cwd") or ".") or root)}
+            plans = sorted((os.path.join(d, p) for d in folders if os.path.isdir(d) for p in os.listdir(d)
+                            if p.endswith(".md")), key=os.path.getmtime)
             if plans:
                 s["task"]["plan"] = os.path.relpath(plans[-1], root)
                 s["task"]["phase"] = "plan"
@@ -445,5 +606,6 @@ def subagent_stop(inp):
     notes = model_notes(name, info["models"], info["launched"])
     surprise = f" · NOTE: {'; '.join(notes)}" if notes else ""
     ledger(root, f"return {agent} ran on {ran} · effort {effort or '?'} · {info['output']:,} output tokens · "
-                 f"{'report delivered' if info['handback'] else 'NO report'}{surprise}")
+                 f"{'report delivered' if info['handback'] else 'NO report'}"
+                 f"{' · ' + failed['text'] if failed else ''}{surprise}")
     return {"systemMessage": message} if message else None

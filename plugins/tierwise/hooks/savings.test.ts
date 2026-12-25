@@ -49,8 +49,6 @@ test('a session with no subagents equals its own single-model baseline', async (
   const b = s.baselines.opus
   expect(Math.abs(b.low - s.measured.cost) < 1e-9).toBe(true)
   expect(Math.abs(b.high - s.measured.cost) < 1e-9).toBe(true)
-  expect(statusLine(s, 'main')).toBe(`Tierwise $${s.measured.cost.toFixed(2)} measured · no delegation yet`)
-  expect(statusLine(s, 'fable')?.includes('all-Fable est.')).toBe(true)
 })
 
 test('real runs: the Fable plan costs more than all-Opus, less than all-Fable', async () => {
@@ -58,16 +56,50 @@ test('real runs: the Fable plan costs more than all-Opus, less than all-Fable', 
   const s = replay(planner)
   expect(s.baselines.opus.savingLow < 0 && s.baselines.opus.savingHigh < 0).toBe(true)
   expect(s.baselines.fable.savingLow > 0 && s.baselines.fable.savingHigh > 0).toBe(true)
-  expect(statusLine(s, 'main')).toBe('Tierwise $1.30 measured · all-Opus est. $0.81–$0.87 · costs 49–62% more')
-  expect(statusLine(s, 'fable')).toBe('Tierwise $1.30 measured · all-Fable est. $1.56–$1.62 · saves 16–20%')
-  // Same work on one Opus session, review included, would have cost a little more than tierwise's $0.37.
-  expect(statusLine(replay(bugfix), 'main')).toBe('Tierwise $0.37 measured · all-Opus est. $0.38–$0.41 · saves 2–10%')
+})
+
+test('the status line always gives both families, the main one first', async () => {
+  const main = bugfix.steps.filter((s) => !s.agentId)
+  const as = (model) => run(main.map((s) => ({ ...s, model })))
+  const lines: [string | undefined, string][] = [
+    [statusLine(replay(planner)), '$1.30 measured · all-Opus est. $0.81–$0.87, costs 49–62% more · all-Fable est. $1.56–$1.62, saves 16–20%'],
+    [statusLine(replay(bugfix)), '$0.37 measured · all-Opus est. $0.31–$0.41, from 20% more to 10% less · all-Fable est. $0.57–$0.73, saves 35–49%'],
+    [statusLine(run(main)), '$0.31 measured · no delegation yet · all-Fable est. $0.57, saves ~45%'],
+    [statusLine(as('claude-fable-5-2')), '$0.57 measured · no delegation yet · all-Opus est. $0.31, costs ~83% more'],
+    [statusLine(as('claude-sonnet-5-6')), '$0.15 measured · all-Opus est. $0.31, saves ~50% · all-Fable est. $0.57, saves ~73%'],
+  ]
+  for (const [line, expected] of lines) expect(line).toBe(`Tierwise ${expected}`)
+  expect(statusLine(summarize(newTally()))).toBe(undefined)
+  // A model without a price makes the measured cost too low, so no saving may be claimed from it.
+  const placeholder = run([{ model: 'claude-opus-5-6', usage: U }, { model: '<synthetic>', usage: {} }])
+  expect(statusLine(placeholder)?.includes('no delegation yet')).toBe(true) // nothing was used, so nothing is missing
+  const unknown = run([{ model: ARN, usage: U }])
+  expect(statusLine(unknown)).toBe('Tierwise $0.00 measured · no comparison: a model was not recognised')
+  expect(panelLines(unknown).filter((l) => l.text.endsWith('unknown: a model was not recognised')).length).toBe(2)
+})
+
+test('the panel compares Tierwise, all-Opus and all-Fable in one table', async () => {
+  const lines = panelLines(replay(planner)).map((l) => l.text)
+  const at = lines.indexOf('                       Cost         Tokens     Result for Tierwise')
+  expect(at > 0).toBe(true)
+  expect(lines.slice(at + 1, at + 6)).toEqual([
+    '  Tierwise (measured)  $1.30        364K',
+    '  all-Opus 5.5 (main)  $0.81–$0.87  350K–692K  costs 49–62% more',
+    '  all-Fable 5.2        $1.56–$1.62  350K–692K  saves 16–20%',
+    '  Speed and quality are not measured in a session. The published evaluation compares both:',
+    '  https://github.com/sharedptr61/tierwise/blob/main/docs/evaluation.md',
+  ])
+  const rerouted = panelLines(run([
+    { model: 'claude-opus-5-6', usage: U },
+    { model: 'claude-opus-4-8', usage: U },
+  ])).map((l) => l.text)
+  expect(rerouted.some((l) => l.startsWith('  all-Opus 5.6/4.8 (main)') && l.endsWith('no delegation yet'))).toBe(true)
 })
 
 test('verdict wording never turns a loss into a saving', async () => {
   expect(verdict({ low: 10, high: 12, savingLow: -1, savingHigh: -2 })).toBe('costs 10–17% more')
   expect(verdict({ low: 10, high: 12, savingLow: 2, savingHigh: 4 })).toBe('saves 20–33%')
-  expect(verdict({ low: 10, high: 12, savingLow: -1, savingHigh: 2 })).toBe('saves between -10% and 17% (too close to call)')
+  expect(verdict({ low: 10, high: 12, savingLow: -1, savingHigh: 2 })).toBe('from 10% more to 17% less')
 })
 
 test('cache writes are billed by their lifetime, and long Haiku prompts at the higher rate', async () => {
@@ -87,8 +119,7 @@ test('recording never changes the tally it was given', async () => {
 test('the panel shows measured figures, both baselines and the method', async () => {
   const text = panelLines(replay(planner)).map((l) => l.text).join('\n')
   expect(text.includes('Measured: $1.30')).toBe(true)
-  expect(text.includes('all-Opus (your main model): $0.81–$0.87 → Tierwise costs 49–62% more')).toBe(true)
-  expect(text.includes('all-Fable: $1.56–$1.62 → Tierwise saves 16–20%')).toBe(true)
+  expect(text.includes('Compared with one model doing the same work')).toBe(true)
   expect(text.includes('tierwise:planner')).toBe(true)
   expect(text.includes('reviews included')).toBe(true)
   expect(panelLines(summarize(newTally())).at(-1)?.text).toBe('No requests recorded yet.')
@@ -203,7 +234,7 @@ test('a session re-routed from Opus 5.6 to 4.8 half way equals its own baseline'
   expect(near(s.measured.cost, 0.1515)).toBe(true)
   expect(near(s.baselines.opus.low, 0.1515) && near(s.baselines.opus.high, 0.1515)).toBe(true)
   expect(near(s.baselines.fable.low, 0.278)).toBe(true)
-  expect(statusLine(s, 'main')?.endsWith('no delegation yet')).toBe(true)
+  expect(statusLine(s)?.includes('no delegation yet · all-Fable est. $0.28')).toBe(true)
 })
 
 test('an agent is priced at the model the main session ran when it started', async () => {
@@ -224,7 +255,7 @@ test('the panel names each version, and says when a price is borrowed or missing
   const lines = panelLines(run(ids.map((model) => ({ model, usage: U })))).map((l) => l.text)
   for (const name of ['  Opus 5.6 ', '  Opus 5.7 ', '  Haiku 4.5 ']) expect(lines.some((l) => l.startsWith(name))).toBe(true)
   expect(lines).toContain('  Opus 5.7: version not in the price list, priced as Opus 5.6.')
-  expect(lines).toContain('  other: model not recognised, counted at $0, so the savings below are overstated.')
+  expect(lines).toContain('  other: model not recognised, counted at $0, so savings cannot be stated.')
   expect(lines).toContain("  Versions: the main session's own, or else the current one (Opus 5.6, Fable 5.2).")
   const real = panelLines(replay(planner)).map((l) => l.text).join('\n')
   for (const name of ['Opus 5.5', 'Fable 5.2', 'Haiku 5.5']) expect(real.includes(`  ${name} `)).toBe(true)

@@ -98,6 +98,27 @@ def failure_signature(result):
     return hashlib.sha1(text.encode()).hexdigest()[:12]
 
 
+PROMPT_CHARS = 20_000  # of the user's request, kept in state.json for the reviewers
+LATER_PROMPTS, LATER_CHARS = 20, 4_000  # and of what was said around it
+
+
+def kept(text, size):
+    """The text, or its start and a note of how much was left out."""
+    text = text or ""
+    return text if len(text) <= size else f"{text[:size]}\n[cut here: {len(text) - size:,} more characters in the session]"
+
+
+def add_prompt(task, prompt):
+    """Keep what the user said after the task began: it can change what a reviewer has to check."""
+    later = task.setdefault("laterPrompts", [])
+    text = kept(prompt, LATER_CHARS)
+    if text.strip() and text != (later[-1] if later else kept(task.get("prompt"), LATER_CHARS)):
+        later.append(text)
+        if len(later) > LATER_PROMPTS:
+            task["laterDropped"] = task.get("laterDropped", 0) + len(later) - LATER_PROMPTS
+            del later[:-LATER_PROMPTS]
+
+
 def record_route(root, r, prompt, by):
     """Write the route to state.json; start a task when the prompt changes code. Returns extra notes."""
     notes = []
@@ -106,6 +127,7 @@ def record_route(root, r, prompt, by):
         note = ensure_config(root)
         if note:
             notes.append(note)
+    said = C.mask_secrets(prompt, load_config(root))  # what is written to disk
     with locked_state(root) as s:
         s["card"] = {k: r[k] for k in ("class", "tier", "plan", "residentEffort", "plannerEffort", "source")}
         s["cardHash"], s["cardBy"], s["cardAt"] = prompt_hash(prompt), by, time.time()
@@ -118,17 +140,95 @@ def record_route(root, r, prompt, by):
                 ledger(root, f"task {t['id']} replaced: nothing had changed when a new task was routed")
             if not task_active(s) or untouched or t.get("phase") in ("verified", "blocked"):
                 base, untracked = snapshot(root)
-                s["task"] = {"id": new_task_id(), "class": r["class"], "tier": r["tier"],
+                # Nothing was changed for the earlier request, so this prompt may add to it, or replace it.
+                earlier = [*t.get("earlierPrompts", []), t.get("prompt") or "", *t.get("laterPrompts", [])] if untouched else []
+                earlier = [p for p in earlier if p]
+                dropped = max(0, len(earlier) - LATER_PROMPTS)  # never the first: it is usually the request itself
+                if dropped:
+                    earlier = earlier[:1] + earlier[dropped + 1:]
+                dropped += (t.get("earlierDropped", 0) + t.get("laterDropped", 0)) if untouched else 0
+                # "Implement it" after a talk about a login is still a login: the risk stays until that task is done.
+                tier = max_tier(t["tier"], r["tier"]) if untouched else r["tier"]
+                if tier != r["tier"]:
+                    notes.append(f"[tierwise] This task stays {tier}, as rated from what was asked before: follow the "
+                                 f"{tier} rules for plan and reviews. If the new request has nothing to do with it, say so "
+                                 "to the user.")
+                s["task"] = {"id": new_task_id(), "class": r["class"], "tier": tier,
                              "phase": "route", "base": base, "untracked": untracked, "started": now_iso(),
-                             "prompt": (prompt or "")[:200], "plan": None, "counters": {}, "attempts": {},
+                             "prompt": kept(said, PROMPT_CHARS), "plan": None, "counters": {}, "attempts": {},
+                             "earlierPrompts": earlier, "earlierDropped": dropped,
                              "rung": 0, "gateBlocks": 0, "reviews": {}}
                 s["inflight"] = {}
-                ledger(root, f"task {s['task']['id']} started: {r['class']} · {r['tier']} · by {by} "
-                             f"({r['source']}) · \"{(prompt or '')[:80]}\"")
+                ledger(root, f"task {s['task']['id']} started: {r['class']} · {tier} · by {by} "
+                             f"({r['source']}) · \"{said[:80]}\"")
             else:
                 t["tier"] = max_tier(t["tier"], r["tier"])  # the prompt can raise the tier, never lower it
+                add_prompt(t, said)
                 ledger(root, f"task {t['id']} continues: prompt routed {r['class']} · {r['tier']}")
+        elif task_active(s):
+            add_prompt(s["task"], said)
     return notes
+
+
+# ---------------------------------------------------------------- agents that were stopped
+
+LIMIT_TEXT = re.compile(r"(?i)fable limit|usage credits|weekly limit|rate.?limit|limit reached|hit your .{0,20}limit|"
+                        r"credit balance")
+
+
+def failure(text, error=None):
+    """Why Claude Code ended an agent, from its error message: {"kind", "text"}. The text is one clean line."""
+    text = text or ""
+
+    def clean(s, size):
+        return "".join(c if c.isprintable() else " " for c in s)[:size].strip()
+
+    if "safeguards flagged" in text:
+        model = re.search(r"([\w. ]{1,40})'s safeguards flagged", text)
+        category = re.search(r"Details:\s*`?\[([\w-]{1,60})\]", text)
+        request = re.search(r"\breq_\w{1,60}", text)
+        facts = [clean(model.group(1), 40)] if model else []
+        facts += [f"category: {category.group(1).replace('_', ' ')}"] if category else []
+        facts += [f"request {request.group(0)}"] if request else []
+        return {"kind": "safeguards", "text": "stopped by Claude's safeguards" + (f" ({', '.join(facts)})" if facts else "")}
+    first = clean(text.strip().split("\n")[0], 200) or clean(str(error or "no details given"), 60)
+    if LIMIT_TEXT.search(text) or error in ("rate_limit", "billing_error"):
+        return {"kind": "limit", "text": f"stopped by a usage limit ({first})"}
+    return {"kind": "error", "text": f"stopped by an API error ({first})"}
+
+
+def runnable(note):
+    """Whether starting this reviewer again can help: not at a usage limit, nor after two tries that did not count."""
+    return not note or note.get("kind") != "limit" and note.get("times", 1) < 2
+
+
+def advice(note):
+    """What an agent's stop means, and what to do about it."""
+    times = note.get("times", 1)
+    if not note.get("kind"):
+        return ("Decide whether to try again or to review the change yourself." if times > 1 else "Continue that reviewer with SendMessage and ask it to finish. STATUS says whether the "
+                "review itself is finished; anything it cannot verify belongs under RISKS.")
+    if note["kind"] == "safeguards":
+        # The way to record a review by hand goes to the user only (times > 1 never blocks), not to the session.
+        return ("It was stopped by Anthropic's safety system, not by Tierwise, and this is not a finding about your code. " +
+                (f"It has been stopped {times} times on this change, so another try is unlikely to help. You can report it "
+                 "with /feedback, giving the request ID, or review the change yourself and then ask Claude to record that "
+                 "with `state record-review {kind}`." if times > 1 else
+                 "This can happen with safe, normal work: run it once more. If it is stopped again, tell the user."))
+    if note["kind"] == "limit":
+        return "Run it again when the limit resets, or once usage credits are available."
+    return "Run it again; if the error repeats, check the connection and https://status.claude.com."
+
+
+def review_gap(task, kind, changed_at):
+    """Why the review of this kind does not count, for the user and the session to read."""
+    note = (task.get("reviewNotes") or {}).get(kind)
+    agent = REVIEW_AGENT[kind]
+    if note and note.get("at", 0) >= changed_at:
+        return f"{agent}: {note['text']}. {advice(note).replace('{kind}', kind)}".strip()
+    if (task.get("reviews") or {}).get(kind):
+        return f"{agent}: the code changed after its review."
+    return f"{agent}: it has not run on this change."
 
 
 # ---------------------------------------------------------------- the gate
@@ -232,10 +332,20 @@ def gate(root, inp):
         elif not failed:
             t["attempts"], t["rung"], t["signatures"] = {}, 0, {}
         s["effortFloor"] = "high" if laddered and t["rung"] >= 1 else None
+        notes = {k: n for k, n in (t.get("reviewNotes") or {}).items() if n.get("at", 0) >= changed_at}
+        for n in notes.values():  # only tries on the code as it is now
+            n["tries"] = [x for x in n.get("tries", []) if x >= changed_at] or [n["at"]]
+            n["times"] = len(n["tries"])
+        if t.get("reviewNotes"):
+            t["reviewNotes"] = notes  # what happened to a review of older code no longer matters
         need = [] if failed else missing_reviews(t, files, work)
+        # A reviewer that ran since the last block without a review that counts is asked for once more.
+        ask = [k for k in need if runnable(notes.get(k))]
+        retry = any(k in notes and notes[k]["at"] > t.get("lastBlockAt", 0) for k in ask)
         capped = t["gateBlocks"] >= cap or (laddered and t["rung"] >= 5)
-        if (failed or need) and new_attempt and not capped:
+        if (failed or ask) and (new_attempt or retry) and not capped:
             t["gateBlocks"] += 1
+            t["lastBlockAt"] = time.time()
             t["lastBlockChangedAt"] = changed_at
             t["phase"], outcome = ("verify" if failed else "review"), "block"
         elif failed or need:
@@ -245,6 +355,9 @@ def gate(root, inp):
         rung, tier, phase = t["rung"], t["tier"], t["phase"]
         task_id = t["id"]
         fable_author = "fable" in (t.get("authorModel") or "")
+        gaps = [review_gap(t, k, changed_at) for k in need]
+        noted = [review_gap(t, k, changed_at) for k in ask if k in notes]
+        stuck = [f"{REVIEW_AGENT[k]}: {notes[k]['text']}. Do not start it again; tell the user." for k in need if k not in ask]
 
     if escalated:
         ledger(root, f"ladder: task {task_id} rung {escalated[0]} -> {escalated[1]} on {', '.join(laddered)}: "
@@ -259,21 +372,26 @@ def gate(root, inp):
         return {"decision": "block", "reason": f"tierwise gate: required checks fail.\n{text}\n\n" + "\n".join(todo)}
     if outcome == "block":
         how = "; ".join(f"{REVIEW_AGENT[k]} at {REVIEW_EFFORT.get(tier, 'high') if k != 'principal' else 'xhigh'}"
-                        for k in need)
+                        for k in ask)
         return {"decision": "block", "reason": (
             f"tierwise gate: checks pass ({', '.join(r['id'] for r in results if r['status'] == 'pass')}). "
             f"{tier} needs these reviews of the current diff before completion: {how}"
             f"{' (Fable wrote this code, so Opus reviews it, not the principal)' if fable_author and tier == 'R3' else ''}"
             ". Build the package with "
-            f"`python3 {PLUGIN_ROOT}/bin/review-package` and give each reviewer only its path. "
-            "Confirm each finding against the code before fixing; then the checks run again.")}
+            f"`python3 {PLUGIN_ROOT}/bin/review-package` and give each reviewer only its path, "
+            f"{'all in one message, ' if len(ask) > 1 else ''}in the foreground (run_in_background: false). "
+            "You need no further skill for this. "
+            "Confirm each finding against the code before fixing; then the checks run again."
+            + "".join(f"\nThe last try did not count. {g}" for g in noted)
+            + "".join(f"\n{g}" for g in stuck))}
     if outcome == "release":
-        why = (f"checks still fail ({', '.join(failed)})" if failed else
-               f"required review(s) not run: {', '.join(REVIEW_AGENT[k] for k in need)}")
+        why = f"checks still fail ({', '.join(failed)})." if failed else "a required review is missing.\n" + "\n".join(gaps)
         tail = (" The debugging ladder or the gate cap is exhausted; the diagnosis is in .tierwise/ledger.md."
-                if phase == "blocked" else " Nothing changed since the last block, so tierwise is not blocking "
+                if phase == "blocked" else " Tierwise does not ask Claude to try again; the task is not verified."
+                if not failed and not ask else " Nothing changed since the last block, so tierwise is not blocking "
                 "again; the task is not verified.")
-        return {"systemMessage": f"tierwise: {why}.{tail}" + (f"\n{text}" if failed else "")}
+        return {"systemMessage": f"tierwise: {why}{'' if failed else chr(10)}{tail if failed else tail.strip()}" +
+                (f"\n{text}" if failed else "")}
     msg = f"tierwise: checks pass ({', '.join(r['id'] for r in results if r['status'] == 'pass')})."
     if missing_tools:
         msg += f" Not run, no tool configured: {', '.join(missing_tools)}."

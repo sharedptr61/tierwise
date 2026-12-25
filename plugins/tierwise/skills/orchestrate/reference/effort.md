@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | Prompt classifier (mod) | Haiku | default; one label, about 2 s, only when rules are unclear |
 | scout | Haiku | low; medium for digests |
-| planner | Fable | xhigh; max for R3 plans, replans, and when the user asks (`planner.effort`, `planner.effortR3`, `planner.replanEffort` in `.claude/tierwise.json`) |
+| planner | Fable, or Opus at the same effort without Fable access | xhigh; max for R3 plans, replans, and when the user asks (`planner.effort`, `planner.effortR3`, `planner.replanEffort` in `.claude/tierwise.json`) |
 | plan amendment | resident | high (`tierwise:amend`) |
 | plan review R2 / R3 | Opus | high / xhigh |
 | resident | Opus | per card: low, medium, high or xhigh |

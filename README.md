@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <img alt="Version 1.1.1" src="https://img.shields.io/badge/version-1.1.1-blue">
+  <img alt="Version 1.2.0" src="https://img.shields.io/badge/version-1.2.0-blue">
   <img alt="Platform: Ubuntu" src="https://img.shields.io/badge/platform-Ubuntu-E95420?logo=ubuntu&logoColor=white">
   <img alt="Claude Code 2.1.299+" src="https://img.shields.io/badge/Claude%20Code-2.1.299%2B-orange">
   <img alt="Python 3.8+" src="https://img.shields.io/badge/python-3.8%2B-informational">
@@ -19,7 +19,7 @@
 
 Running every agent on the strongest model is expensive and slow, and most of the work does not need it. **Tierwise is a Claude Code plugin that gives each step to the model it actually needs**, enforces that routing every time an agent is started, and refuses to call a change finished until its checks pass.
 
-In a head-to-head evaluation on the same research and build jobs, Tierwise did the work for **70% less than running everything on Fable and 7% less than running everything on Opus**, finished **twice as fast as all-Fable**, passed **all 19 hidden acceptance tests in every run**, and matched all-Opus on research quality in blind judging.
+In a head-to-head evaluation on the same research and build jobs, Tierwise did the work for **70% less than running everything on Fable and 7% less than running everything on Opus**, finished **twice as fast as all-Fable**, passed **all 19 hidden acceptance tests in every run**, and matched all-Opus on research quality in blind judging. Those were large jobs with many agents. **On small tasks Tierwise costs more than plain Opus**, because it adds an independent review: [see below](#evaluation-honestly).
 
 ## Performance
 
@@ -89,7 +89,7 @@ Your main session stays on Opus, so its prompt cache is never thrown away. Every
 1. **Route.** Each prompt gets a routing card: the kind of task, a risk tier (R0–R3), whether it needs a plan, the effort, the agents, tests and security checks. Anything touching auth, secrets, payments, migrations or infrastructure is rated highest risk.
 2. **Enforce.** A guard checks every agent start: the right model and effort, review floors by risk, caps on expensive escalations, and nothing below Opus for high-risk code. Haiku is kept to finding things; judgement goes to Sonnet or above.
 3. **Verify.** When the session tries to finish, a gate runs the checks the change needs: syntax, a built-in secret scan, your tests, type checks, dependency and static analysis where configured. It blocks with a short digest while they fail, and escalates through a debugging ladder only when the same failure repeats.
-4. **Measure.** Every request is priced from the usage the API reports. The status line and `/tierwise-savings` show what the session cost against doing it on one model.
+4. **Measure.** Every request is priced from the usage the API reports. The status line and `/tierwise-savings` show what the session cost against doing it all on Opus and all on Fable.
 
 ## Install
 
@@ -115,10 +115,12 @@ Work as you normally would. Each prompt gets its routing card; Tierwise starts t
 | Command | What it does |
 | --- | --- |
 | `/tierwise-savings` | Measured cost by model and agent, against all-Opus and all-Fable estimates |
+| `/tierwise-savings history` | The same by week and by project; `--weeks N` and `--project NAME` narrow it |
+| `/tierwise:doctor` | Checks the setup: versions, hooks, test commands, scanners and the models your account can use |
 | `/tierwise:commit-message` | A conventional commit message for the staged change |
 | `/tierwise:debt` | Lists every `shortcut:` comment with its limit and upgrade trigger |
 | `/tierwise:terse` | Short replies until you say "normal mode" |
-| `/tierwise:compress-memory <file>` | Shortens a CLAUDE.md, with a backup |
+| `/tierwise:compress-memory <file>` | Shortens a CLAUDE.md, with a backup and a check that code, links and headings survived and no number is new |
 
 Per-project settings live in `.claude/tierwise.json`, written from auto-detection the first time and confirmed with you once. See the [plugin reference](plugins/tierwise/README.md) for every option.
 
@@ -126,13 +128,15 @@ Per-project settings live in `.claude/tierwise.json`, written from auto-detectio
 
 Tierwise itself sends nothing to any third party. Routing rules, the secret and syntax checks, cost measurement and the ledger all run locally. Its only model calls go through your own Claude Code session: the agents it starts, and a short Haiku classification when a prompt's routing is unclear. Checks you configure run as those tools normally do (for example, `npm audit` and `pip-audit` query their vulnerability databases). Static analysis runs Semgrep only with your project's own rules and with metrics switched off.
 
-**What Tierwise writes, all inside your project:** `.claude/tierwise.json` (its settings), `.tierwise/` (task state, plans, reports and a ledger that records each task's route and the first 200 characters of the prompt that started it), and one line in `.git/info/exclude` so `.tierwise/` stays out of git. It never changes Claude Code's own settings files, and nothing it stores leaves your machine. Delete `.tierwise/` at any time to clear it. Every hook, script and model call Tierwise makes is listed in [What runs on your machine](plugins/tierwise/README.md#what-runs-on-your-machine).
+**What Tierwise writes in your project:** `.claude/tierwise.json` (its settings), `.tierwise/` (task state, plans, reports and a ledger; the task state and the review packages contain your request, so that reviewers can check the work against it), and one line in `.git/info/exclude` so `.tierwise/` stays out of git. **Outside your project** it writes only the savings history, `~/.claude/tierwise/history/`: dates, project paths, token counts and costs, no prompts and no code, readable only by you. It never changes Claude Code's own settings files. Agents read these files as part of your Claude Code session; Tierwise sends them nowhere else. Delete either folder at any time to clear it. Every hook, script and model call Tierwise makes is listed in [What runs on your machine](plugins/tierwise/README.md#what-runs-on-your-machine).
 
 ## Evaluation, honestly
 
 - **Research:** Tierwise scored level with all-Opus (83.7 vs 83.0) but below all-Fable (91.0), which both judges ranked first.
 - **Builds:** Tierwise averaged ahead of all-Fable (67.2% vs 60.8%) and behind all-Opus (75.0%). Quality varied between runs: the top-scoring build of the whole panel was a Tierwise run, while the other two scored below all-Opus.
-- **Scope:** the measurements cover multi-agent research and build workflows with Tierwise's model routing. Three Tierwise runs and one run each of the alternatives is a small sample.
+- **Against all-Opus the saving is small and varies:** 7% on average, between 0.4% and 13% in the three runs. The large saving is against all-Fable.
+- **Small tasks cost more, not less.** On three small coding tasks (December 2026, Opus 5.6) plain Opus and Tierwise both passed all 21 hidden tests, but plain Opus cost $0.67 in total and Tierwise $1.56, and Tierwise took 2.7 minutes instead of 1.1. The difference pays for independent reviews and Tierwise's instructions. For quick, low-risk edits, plain Claude Code is cheaper.
+- **Scope:** the large-job measurements cover multi-agent research and build workflows with Tierwise's model routing. Three Tierwise runs and one run each of the alternatives is a small sample.
 
 Full method, every number and the raw data: [docs/evaluation.md](docs/evaluation.md) · [evals/workflow-arms/evaluation.json](evals/workflow-arms/evaluation.json) · interactive report: [docs/report.html](docs/report.html) (open locally in a browser).
 

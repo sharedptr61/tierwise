@@ -1,13 +1,52 @@
 import json
 import os
+import subprocess
+import sys
 import unittest
 
-from helpers import RepoTest
+from helpers import BIN, RepoTest
 from mlib import checks as C
 from mlib.common import (changed_files, default_config, deep_merge, ensure_layout, glob_match, load_config,
                          locked_state, load_state, max_effort, max_tier, path_tier, snapshot, week_key)
 
 CFG = default_config()
+
+
+class SecretScanReadsTheWholeDiff(RepoTest):
+    KEY = "AKIA" + "Z7Q2M4X9K1B8T3W6"
+
+    def found(self, name, before, after, cfg=None):
+        path = os.path.join(os.fsencode(self.root), name)
+        for data in (before, after):
+            with open(path, "wb") as f:
+                f.write(data)
+            if data is before:
+                self.git("add", "-A")
+                self.git("commit", "-qm", "before")
+        return C.scan_secrets(self.root, "HEAD", changed_files(self.root, "HEAD"), cfg)
+
+    def test_added_text_cannot_hide_what_follows_it(self):
+        key = self.KEY.encode()
+        for name, added in [(b"plus.txt", b"++ b/other.txt\n" + key + b"\n"), (b"plus2.txt", b"++ x\n" + key + b"\n"),
+                            (b"cr.txt", b"x\r" + key + b"\n"), (b"feed.txt", b"x\x0c" + key + b"\n"),
+                            (b"sep.txt", "x\u2028".encode() + key + b"\n"), (b"caf\xe9.txt", key + b"\n")]:
+            with self.subTest(name=name):
+                self.assertEqual(len(self.found(name, b"start\n", b"start\n" + added)), 1)
+
+    def test_a_rule_that_ends_the_line_works_in_a_crlf_file(self):
+        cfg = {"secrets": {"rules": [{"id": "ours", "regex": "acme-[0-9]{6}$"}]}}
+        self.assertEqual(self.found(b"win.txt", b"a\r\n", b"a\r\n\r\n\r\nid acme-123456\r\n", cfg),
+                         ["win.txt: ours (added line 3)"])
+
+    def test_names_match_their_files_in_any_locale(self):
+        self.write("ölçüm.py", "A = 1\n")
+        code = "import os; from mlib.common import untracked; print(all(map(os.path.exists, untracked('.'))))"
+        env = {**os.environ, "PYTHONPATH": BIN, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+        p = subprocess.run([sys.executable, "-c", code], cwd=self.root, env=env, capture_output=True, text=True)
+        self.assertEqual(p.stdout, "True\n", p.stderr)
+
+    def test_a_removed_line_is_not_reported(self):
+        self.assertEqual(self.found(b"old.txt", b"a\n" + self.KEY.encode() + b"\n-- c\n", b"a\nb\n"), [])
 
 
 class Globs(unittest.TestCase):
@@ -19,6 +58,7 @@ class Globs(unittest.TestCase):
         self.assertTrue(glob_match("./infra/main.tf", "**/*.tf"))
 
     def test_path_tiers(self):
+        self.assertEqual(path_tier("src/auth/lo\ngin.py", CFG), "R3")  # a line break in a name hides nothing
         self.assertEqual(path_tier("src/billing/charge.py", CFG), "R3")
         self.assertEqual(path_tier("api/routes/users.py", CFG), "R2")
         self.assertEqual(path_tier("package.json", CFG), "R2")

@@ -14,6 +14,7 @@ from mlib import checks as C  # noqa: E402
 from mlib.common import (main_root, changed_files, emit, ensure_layout, git_root, hook_input, load_config,  # noqa: E402
                          load_state, paths_tier)
 from mlib.flow import gate  # noqa: E402
+from mlib.guard import collect_failed  # noqa: E402
 
 
 def main():
@@ -25,6 +26,8 @@ def main():
     if a.gate:
         inp = hook_input()
         root = main_root(inp.get("cwd") or ".")
+        if root:
+            collect_failed(root, inp)
         out = gate(root, inp) if root else None
         if out:
             emit(out)

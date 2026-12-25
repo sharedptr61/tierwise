@@ -107,6 +107,7 @@ class DigestAndEnvironment(RepoTest):
 
     def test_changed_files_limit_counts_bytes(self):
         files = [f"dossier/é{i:05d}.txt" for i in range(9000)]  # 2 bytes per é
+        self.assertEqual(C._changed_env(["a\n--config=x.py", "b.py"]), '"a\\n--config=x.py"\nb.py')
         text = C._changed_env(files, limit=120_000)
         self.assertLessEqual(len(text.encode()), 120_000)
         self.assertTrue(text.endswith(".txt"))

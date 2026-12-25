@@ -1,6 +1,8 @@
 import json
 from unittest import mock
 import os
+import re
+import subprocess
 import time
 import unittest
 
@@ -19,6 +21,9 @@ def updated(out):
     return (out or {}).get("hookSpecificOutput", {}).get("updatedInput")
 
 
+REPORT = "STATUS: done\nCHANGED: none\nCHECKS: none\nRISKS: none\nREPORT: none"
+
+
 class GuardBase(RepoTest):
     def start(self, prompt="Add a CSV exporter to app/core.py", tier=None):
         r = route(prompt, load_config(self.root))
@@ -27,8 +32,8 @@ class GuardBase(RepoTest):
         flow.record_route(self.root, r, prompt, "test")
         return load_state(self.root)
 
-    def spawn(self, subagent, caller=None, permission_mode="default", **ti):
-        inp = {"cwd": self.root, "tool_name": "Agent", "permission_mode": permission_mode,
+    def spawn(self, subagent, caller=None, permission_mode="default", cwd=None, **ti):
+        inp = {"cwd": cwd or self.root, "tool_name": "Agent", "permission_mode": permission_mode,
                "tool_input": {"subagent_type": subagent, "prompt": "go", "description": "d", **ti}}
         if caller:
             inp["agent_type"] = caller
@@ -117,12 +122,15 @@ class PreAgent(GuardBase):
         self.assertIsNone(self.spawn("tierwise:principal", effort="max"))
         self.assertEqual(decision(self.spawn("tierwise:principal")), "deny")  # cap of two
 
-    def test_fable_exhausted_routes_planner_to_opus_max(self):
-        self.start()
-        with locked_state(self.root) as s:
-            s["fable"] = {"week": week_key(), "output": 0, "exhausted": week_key()}
-        up = updated(self.spawn("tierwise:planner"))
-        self.assertEqual((up["model"], up["effort"]), ("opus", "max"))
+    def test_fable_exhausted_routes_planner_to_opus_at_the_cards_effort(self):
+        for tier, effort in (("R1", None), ("R3", "max")):  # None: the agent's own pinned xhigh
+            with self.subTest(tier):
+                self.start(tier=tier)
+                with locked_state(self.root) as s:
+                    s["fable"] = {"week": week_key(), "output": 0, "exhausted": week_key()}
+                    s["card"] = {"plannerEffort": effort or "xhigh"}
+                up = updated(self.spawn("tierwise:planner"))
+                self.assertEqual((up["model"], up.get("effort")), ("opus", effort))
 
     def test_planner_effort_from_card(self):
         self.start("Add a CSV exporter to app/core.py")
@@ -220,6 +228,8 @@ class R3PlanFirst(GuardBase):
     def test_user_can_say_no_plan_and_lower_tiers_are_free(self):
         self.start("Split the orders table and migrate the data, no plan")
         self.assertIsNone(self.edit_main("db/migrations/0002.sql"))
+        with locked_state(self.root) as s:
+            s["task"]["phase"] = "verified"  # an unfinished R3 task would pass its tier on
         self.start("Add a CSV exporter to app/core.py")
         self.assertIsNone(self.edit_main("app/core.py"))
 
@@ -239,7 +249,7 @@ class SubagentStop(GuardBase):
             rows.append({"type": "assistant", "timestamp": stamp(),
                          "message": {"model": then or model, "usage": {"output_tokens": 5},
                                                           "content": [
-                {"type": "tool_use", "name": "SubagentHandback", "input": {"message": "STATUS: done"}}]}})
+                {"type": "tool_use", "name": "SubagentHandback", "input": {"message": REPORT}}]}})
         if error:
             rows.append({"type": "assistant", "isApiErrorMessage": True,
                          "message": {"model": "<synthetic>", "content": [{"type": "text", "text": error}]}})
@@ -281,6 +291,19 @@ class SubagentStop(GuardBase):
         self.write(".tierwise/plans/t-x.md", "# plan\n")
         self.stop("tierwise:planner", self.transcript("claude-fable-5-2", 10))
         self.assertEqual(load_state(self.root)["task"]["plan"], ".tierwise/plans/t-x.md")
+
+    def test_a_plan_written_in_a_linked_worktree_is_recorded(self):
+        self.start(tier="R3")
+        tree = os.path.join(self.tmp, "tree")
+        self.git("worktree", "add", "-q", "-b", "side", tree)
+        plan = os.path.join(tree, ".tierwise", "plans", "p.md")
+        os.makedirs(os.path.dirname(plan))
+        with open(plan, "w") as f:
+            f.write("# plan\n")
+        guard.subagent_stop({"cwd": tree, "agent_type": "tierwise:planner",
+                             "agent_transcript_path": self.transcript("claude-fable-5-2", 10)})
+        recorded = load_state(self.root)["task"]["plan"]
+        self.assertEqual(os.path.realpath(os.path.join(self.root, recorded)), os.path.realpath(plan))
 
     def test_off_fable_planner_is_flagged(self):
         self.start()
@@ -355,7 +378,7 @@ class SubagentStop(GuardBase):
         self.assertEqual(st["task"]["reviews"], {})  # the earlier report is not a review of the new code
         with open(path, "a") as f:
             f.write(json.dumps({"type": "assistant", "timestamp": stamp(), "message": {"model": "claude-fable-5-2", "content": [
-                {"type": "tool_use", "name": "SubagentHandback", "input": {}}]}}) + "\n")
+                {"type": "tool_use", "name": "SubagentHandback", "input": {"message": REPORT}}]}}) + "\n")
         self.stop("tierwise:principal", path)
         self.assertIn("principal", load_state(self.root)["task"]["reviews"])
 
@@ -395,7 +418,7 @@ class SubagentStop(GuardBase):
                 with open(path, "w") as f:
                     f.write(json.dumps({"type": "assistant", "timestamp": when, "message": {
                         "model": "claude-opus-5-6", "content": [
-                            {"type": "tool_use", "name": "SubagentHandback", "input": {}}]}}) + "\n")
+                            {"type": "tool_use", "name": "SubagentHandback", "input": {"message": REPORT}}]}}) + "\n")
                 self.stop("tierwise:security-reviewer", path)
                 self.assertEqual(load_state(self.root)["task"]["reviews"].get("security"), expected)
 
@@ -459,6 +482,83 @@ class Worktrees(GuardBase):
         self.assertTrue(os.path.isdir(os.path.join(self.root, ".tierwise", "reports", "checks")))
         self.assertFalse(os.path.exists(os.path.join(wt, ".tierwise")))
 
+    def note(self, agent="tierwise:builder", cwd=None):
+        out = guard.subagent_start({"cwd": cwd or self.root, "agent_type": agent, "agent_id": "a"})
+        return out and out["hookSpecificOutput"]["additionalContext"]
+
+    def commit(self, root, rel="app/new.py"):
+        with open(os.path.join(root, rel), "a") as f:
+            f.write("# more\n")
+        self.git("-C", root, "add", "-A")
+        self.git("-C", root, "commit", "-qm", "more")
+        return self.git("-C", root, "rev-parse", "HEAD").strip()
+
+    def test_a_builder_is_told_the_commit_and_what_its_worktree_lacks(self):
+        wt = self.add_worktree()
+        head = self.commit(self.root)
+        self.assertNotIn("Not committed", self.note())
+        self.write("README.md", "# edited\n")
+        self.write("app/brand_new.py", "N = 1\n")
+        for cwd in (self.root, wt):
+            note = self.note(cwd=cwd)
+            self.assertIn(f"git merge --ff-only {head}", note)
+            self.assertIn("already committed", note)
+            for name in ("README.md", "app/brand_new.py"):
+                self.assertIn(name, note)
+        for i in range(12):
+            self.write(f".cache/{i:02d}", "x\n")
+        self.assertIn("'README.md', '.cache/00'", self.note())  # changed files first: the worktree has old copies
+        self.assertIn("and 4 more", self.note())
+
+    def test_the_commands_in_the_note_bring_the_worktree_to_the_commit(self):
+        wt = self.add_worktree()
+        head = self.commit(self.root)
+        def run(cmd):
+            return subprocess.run(cmd, shell=True, cwd=wt, capture_output=True, text=True).returncode
+        def commands():
+            lines = self.note().splitlines()
+            merge = next(l for l in lines if l.startswith("git merge"))
+            switch = re.search(r"`(git switch -C [^`]+)`", self.note()).group(1)
+            return merge, switch.replace("<your branch>", "unit-1")
+        merge, _ = commands()
+        self.assertEqual(run(merge), 0)
+        self.assertEqual(self.git("-C", wt, "rev-parse", "HEAD").strip(), head)
+        # The remote's branch moved on while the task's branch did not: the histories diverge.
+        self.commit(wt, "app/mainline.py")
+        head = self.commit(self.root)
+        merge, switch = commands()
+        self.assertNotEqual(run(merge), 0)
+        self.assertEqual(run(switch), 0)
+        self.assertEqual(self.git("-C", wt, "rev-parse", "HEAD").strip(), head)
+        self.assertEqual(self.git("-C", wt, "branch", "--show-current").strip(), "unit-1")
+
+    def test_a_session_in_its_own_worktree_hands_over_its_own_commit(self):
+        os.makedirs(os.path.join(self.root, ".tierwise"), exist_ok=True)
+        wt = self.add_worktree()
+        head = self.commit(wt)
+        self.assertIsNone(self.spawn("tierwise:builder", cwd=wt))  # no task needed
+        self.assertIn(head, self.note())
+        self.spawn("tierwise:builder")  # then one from the main checkout
+        self.assertNotIn(head, self.note())
+
+    def test_only_isolated_agents_get_the_note(self):
+        self.start()
+        for agent in ("tierwise:scout", "tierwise:reviewer", "Explore", "tierwise:debugger"):
+            self.assertIsNone(self.note(agent), agent)
+        self.spawn("tierwise:debugger", isolation="worktree")
+        self.assertIn("git merge", self.note("tierwise:debugger"))
+        self.spawn("tierwise:debugger")
+        self.assertIsNone(self.note("tierwise:debugger"))
+
+    def test_the_start_hook_never_stops_a_builder(self):
+        self.assertIsNone(self.note(cwd=self.tmp))
+        with mock.patch.object(guard, "main_root", side_effect=OSError("boom")):
+            self.assertIsNone(self.note())
+        empty = os.path.join(self.tmp, "empty")
+        os.makedirs(empty)
+        self.git("-C", empty, "init", "-q")
+        self.assertIsNone(self.note(cwd=empty))
+
 
 class Gate(GuardBase):
     def setUp(self):
@@ -470,6 +570,22 @@ class Gate(GuardBase):
 
     def test_no_task_no_gate(self):
         self.assertIsNone(self.gate())
+
+    def test_a_file_with_a_name_outside_ascii_is_checked(self):
+        self.write("app/ölçüm.py", "A = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "two")
+        self.start(tier="R0")
+        self.write("app/ölçüm.py", "def broken(:\n")
+        self.assertIn("FAIL syntax", self.gate()["reason"])
+
+    def test_a_file_name_that_is_not_utf8_is_checked(self):
+        self.start(tier="R0")
+        with open(os.path.join(os.fsencode(self.root), b"app/caf\xe9.py"), "w") as f:
+            f.write("def broken(:\n")
+        reason = self.gate()["reason"]
+        self.assertIn("FAIL syntax", reason)
+        self.assertIn("caf\\udce9.py", reason)
 
     def test_no_changes_no_gate(self):
         self.start()
@@ -509,8 +625,8 @@ class Gate(GuardBase):
         self.write("app/core.py", "def add(a, b):\n    return a + b\n")
         self.assertEqual(self.gate()["decision"], "block")
         out = self.gate()
-        self.assertIn("required review(s) not run: tierwise:reviewer, tierwise:security-reviewer",
-                      out["systemMessage"])
+        self.assertIn("tierwise:reviewer: it has not run", out["systemMessage"])
+        self.assertIn("tierwise:security-reviewer: it has not run", out["systemMessage"])
         self.assertEqual(load_state(self.root)["task"]["phase"], "review")
 
     def test_pass_then_review_then_verified(self):
@@ -634,7 +750,7 @@ class Gate(GuardBase):
         with locked_state(self.root) as s:
             s["task"]["reviews"].update(principal=time.time() + 1, security=time.time() + 1)
         out = self.gate(transcript_path=self.transcript_of("claude-fable-5-2"))
-        self.assertIn("required review(s) not run: tierwise:reviewer", out["systemMessage"])  # principal does not count
+        self.assertIn("tierwise:reviewer: it has not run on this change", out["systemMessage"])  # principal does not count
 
     def test_r3_code_by_opus_is_reviewed_by_the_principal(self):
         self.start(tier="R3")

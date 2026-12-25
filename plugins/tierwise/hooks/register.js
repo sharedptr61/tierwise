@@ -3,11 +3,16 @@
 // Rule logic lives in ../bin (Python), shared with the settings-hook fallback, so both routes agree.
 import { atom, read, update } from 'claude-code'
 import { EFFORTS, LABELS, isUserPrompt, isoWeek, maxEffort, spawnModel } from './policy.js'
-import { addStep, addTaskUsage, nameAgent, newTally, panelLines, statusLine, summarize } from './savings.js'
+import { addStep, addTaskUsage, historyEntry, nameAgent, newTally, panelLines, statusLine, summarize } from './savings.js'
 
 const PANE = 'tierwise-savings'
 // Change the shape tag when the tally's fields change: it declines what an earlier version stored.
 const tally = atom({ plugin: 'tierwise', key: 'tally' }, newTally(), { shape: 'tally-2' })
+
+// This session's name in the savings history. It lives as long as the tally: a session that starts a new tally
+// starts a new entry too, so nothing is counted twice.
+const historyId = atom({ plugin: 'tierwise', key: 'history-id' }, '', { shape: 'history-id-1' })
+const USAGE = 'Usage: /tierwise-savings (this session), or /tierwise-savings history [--weeks N] [--project NAME]'
 
 async function classify($, prompt, label) {
   const argv = ['python3', `${$.plugin.root}/bin/classify-risk`, '--mod', ...(label ? ['--label', label] : [])]
@@ -46,7 +51,7 @@ let usageWrites = Promise.resolve() // one read-modify-write of usage.json at a 
 async function record($, root, step) {
   try {
     const t = await update($, tally, (value) => addStep(value ?? newTally(), step))
-    $.ui.status(statusLine(summarize(t), 'main'))
+    $.ui.status(statusLine(summarize(t)))
   } catch (err) {
     $.ui.log(`tierwise: could not record usage (${String(err).slice(0, 200)})`)
   }
@@ -57,6 +62,30 @@ async function record($, root, step) {
   await usageWrites
 }
 
+// Hand the session's running totals to bin/savings, which keeps them by week and project.
+async function recordHistory($, root) {
+  const t = (await read($, tally)) ?? newTally()
+  if (!root || !t.requests) return
+  const fresh = `${await $.clock.now()}-${Math.random().toString(36).slice(2, 10)}`
+  const id = await update($, historyId, (value) => value || fresh)
+  const stdin = JSON.stringify({ id, root, ...historyEntry(summarize(t)) })
+  const r = await $.process.run(['python3', `${$.plugin.root}/bin/savings`, '--record'], { stdin, timeoutMs: 5000 })
+  if (r.exitCode !== 0) $.ui.log(`tierwise: could not record the savings history (${r.stderr.slice(0, 200)})`)
+}
+
+// The report's own flags, or undefined: nothing typed here reaches the script except these.
+function historyArgs(args) {
+  const m = /^history((?:\s+--weeks\s+\d{1,3}|\s+--project\s+[^\s-]\S*)*)$/.exec(args.trim())
+  return m ? m[1].split(/\s+/).filter(Boolean) : undefined
+}
+
+function stopText(e) {
+  if (e.reason !== 'refusal') return undefined
+  const category = e.refusal?.category ? ` (category: ${e.refusal.category.replaceAll('_', ' ')})` : ''
+  return (who) =>
+    `Claude's safeguards stopped ${who}${category}, not Tierwise. This can happen with safe, normal work and is not a finding about your code.`
+}
+
 export const register = (on) => {
   let root // the project's git root, once a prompt has been routed
   let cardEffort // the resident's effort for the current prompt
@@ -65,12 +94,18 @@ export const register = (on) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: PANE,
-      description: "Show what this session cost with Tierwise, by model and agent, against one-model estimates",
+      description: "What this session cost with Tierwise, against one-model estimates; add 'history' for weeks and projects",
     })
     return next(e)
   })
 
-  on('command.run', { command: PANE }, async ($) => {
+  on('command.run', { command: PANE }, async ($, e) => {
+    if (e.args?.trim()) {
+      const args = historyArgs(e.args)
+      if (!args) return { text: USAGE }
+      const r = await $.process.run(['python3', `${$.plugin.root}/bin/savings`, ...args], { timeoutMs: 10000 })
+      return { text: r.exitCode === 0 ? r.stdout : `Tierwise could not read the savings history: ${r.stderr.slice(0, 300)}` }
+    }
     await $.ui.open({ id: PANE, title: 'Tierwise savings' })
     return { text: 'Tierwise savings pane opened.' }
   })
@@ -145,13 +180,30 @@ export const register = (on) => {
     return started
   }).catch(($, e, next) => next(e)) // fail open: the PreToolUse guard still checks the spawn
 
+  // After each turn: say at once when Claude's safeguards ended it, and record the main session's totals.
+  on('turn.complete', async ($, e, next) => {
+    const result = await next(e)
+    try {
+      const say = root && stopText(e)
+      if (say) {
+        const type = e.agentId && ((await read($, tally)) ?? newTally()).agentTypes[e.agentId]
+        $.ui.toast(say(e.agentId ? type || 'an agent' : 'this session'), { timeoutMs: 15000 })
+      }
+      if (!e.agentId) await recordHistory($, root)
+    } catch (err) {
+      $.ui.log(`tierwise: could not record the session's history (${String(err).slice(0, 200)})`)
+    }
+    return result
+  })
+
   // Leave the session's measured totals in the project's ledger.
   on('session.end', async ($, e, next) => {
     try {
       const s = summarize((await read($, tally)) ?? newTally())
-      const line = statusLine(s, 'main')
+      const line = statusLine(s)
       if (root && line) {
         await $.process.run(['python3', `${$.plugin.root}/bin/state`, 'ledger', `session usage: ${line}`], { cwd: root, timeoutMs: 5000 })
+        await recordHistory($, root)
       }
     } catch {
       // the session is closing; a missing ledger line is not worth delaying it

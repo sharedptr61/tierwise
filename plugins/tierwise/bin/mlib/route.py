@@ -47,6 +47,11 @@ FAILURE = _W("fix", "bug", "bugs", "error", "errors", "exception", "traceback", 
 FEATURE = _W("add", "implement", "create", "build", "support", "introduce", "new", "refactor", "redesign",
              "restructure", "extract", "rewrite", "split", "port", "migrate", "convert", "integrate", "enable")
 
+# Taken out before R3_WORDS is tried: git's checkout is not a shop's. Only phrases that cannot mean the risky thing
+# belong here. A word too many costs a plan and two reviews; a word too few costs the security review of a payment or
+# access change ("author" and "token count" were tried and hid real access rules).
+GIT_CHECKOUT = re.compile(r"\bgit checkout\b|\b(?:commits?|branch|worktree) (?:back )?into (?:this|the|my) checkout\b",
+                          re.IGNORECASE)
 R3_WORDS = re.compile(
     r"\b(?:auth\w*|log ?in|log ?out|sign ?in|password\w*|passwd|credentials?|secrets?|api ?keys?|tokens?|"
     r"sessions?|oauth|jwt|saml|sso|crypt\w*|encrypt\w*|decrypt\w*|signing|signature|hash(?:ing)? passwords?|"
@@ -119,7 +124,7 @@ def rule_class(prompt, paths):
 
 
 def prompt_tier(prompt):
-    if R3_WORDS.search(prompt or ""):
+    if R3_WORDS.search(GIT_CHECKOUT.sub(" ", prompt or "")):
         return "R3"
     if R2_WORDS.search(prompt or ""):
         return "R2"
@@ -272,10 +277,14 @@ def card_text(r, sg_installed=None):
     if r["class"] != "question":
         notes.append("Delegate only to tierwise:<agent> agents; the gate runs the checks at Stop.")
     # Other plugins' session bootstraps may ask for every skill that might apply; the card narrows that per prompt.
-    notes.append(f"Use the Skill tool now, once each, for: {', '.join(r['skills'])}. Load no other process skills."
-                 if r["skills"] else "No process skill is needed for this prompt.")
+    now = [s for s in r["skills"] if s != "tierwise:execute"]  # it carries out a plan, so it can wait for one
+    notes.append(f"Use the Skill tool now, once each, for: {', '.join(now)}. Load no other process skills."
+                 if now else "No process skill is needed for this prompt.")
     if r["plan"] or any(a.split("(")[0] in ("builder", "analyst", "debugger") for a in r["agents"]):
-        notes.append("Load tierwise:orchestrate before you delegate or plan.")
+        notes.append("Load tierwise:orchestrate before you plan or hand work to a builder, not just to run a review: when "
+                     "you finish, the gate names the reviews this change needs and how to start them.")
+    if "tierwise:execute" in r["skills"]:
+        notes.append("Once a plan is written, load tierwise:execute.")
     if r["plan"] and r["tier"] in ("R1", "R2"):
         notes.append("You may skip the plan only for a small, fully specified change (about three files or fewer): "
                      "record `Ruling: no plan - <why>` with the state script first. The tier's reviews still run.")

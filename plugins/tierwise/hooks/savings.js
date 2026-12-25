@@ -5,10 +5,13 @@
 // limits expressed in dollars, not a bill.
 //
 // Estimated: what the same work would have cost done in ONE session on one model, given as a range.
-//   low  = the same tokens at that model's prices, without each subagent's start-up context
-//   high = low, plus what one growing session really pays: each subagent request re-reads the main
-//          context, and what subagents read and wrote stays in context for every later main request.
-// Not modelled: a different model's thinking length, retries or success rate.
+//   low  = the same tokens at that model's prices, without each subagent's start-up context and without
+//          Tierwise's reviews, which a plain session would not run
+//   high = the same with the reviews, plus what one growing session really pays: each subagent request
+//          re-reads the main context, and what subagents read and wrote stays in context for every later
+//          main request.
+// Not modelled: Tierwise's own instructions in the main session, and a different model's thinking length,
+// retries or success rate.
 
 // USD per million tokens: input, output, cache read. Claude API list prices, as published on PRICES_AS_OF.
 // Fast mode costs double and is not told apart here.
@@ -39,6 +42,7 @@ export const PRICES = {
 }
 export const HAIKU_OVER_100K = [0.5, 2.5, 0.05] // Haiku 5.5 only
 export const PRICES_AS_OF = '2026-12-24'
+const EVALUATION = 'https://github.com/sharedptr61/tierwise/blob/main/docs/evaluation.md'
 export const NAMES = { fable: 'Fable', mythos: 'Mythos', opus: 'Opus', sonnet: 'Sonnet', haiku: 'Haiku' }
 // The current version of each family: what an estimate uses, and the price of a version not listed above.
 const LATEST = { fable: 'fable-5-2', mythos: 'mythos-5-2', opus: 'opus-5-6', sonnet: 'sonnet-5-6', haiku: 'haiku-5-5' }
@@ -118,6 +122,7 @@ export function newTally() {
 
 // Record one request. agentId undefined means the main session. Returns a new tally (input untouched).
 export function addStep(tally, { agentId, model, usage }) {
+  if (tokens(parts(usage)) === 0) return tally // a placeholder, such as after an API error, not a served request
   const t = JSON.parse(JSON.stringify(tally))
   const p = parts(usage)
   const key = modelKey(model)
@@ -188,6 +193,9 @@ function writeMultiplier(p) {
   return w ? (p.write5m * 1.25 + p.write1h * 2) / w : 2
 }
 
+// The principal also debugs, but its reviews are the usual case; leaving it out errs towards a smaller saving.
+const REVIEWERS = ['tierwise:reviewer', 'tierwise:security-reviewer', 'tierwise:principal']
+
 export function summarize(t) {
   const measured = {
     cost: Object.values(t.byModel).reduce((s, m) => s + m.cost, 0),
@@ -195,8 +203,9 @@ export function summarize(t) {
     requests: t.requests,
   }
   const agents = Object.values(t.agents)
+  const workers = Object.entries(t.agents).filter(([id]) => !REVIEWERS.includes(t.agentTypes[id])).map(([, a]) => a)
   const main = Object.values(t.main).reduce(add, ZERO())
-  const sameTokens = tokens(main) + agents.reduce((s, a) => s + tokens(a.rest), 0)
+  const sameTokens = (list) => tokens(main) + list.reduce((s, a) => s + tokens(a.rest), 0)
   const extra = (a) => a.requests * a.mainCtxAtStart + a.content * Math.max(t.mainSteps - a.mainStepsAtEnd, 0)
   const oneSessionExtra = agents.reduce((s, a) => s + extra(a), 0)
   const W = writeMultiplier(main)
@@ -204,21 +213,31 @@ export function summarize(t) {
   for (const fam of ['opus', 'fable']) {
     // Work done while the main session ran this family keeps the version it ran; other work gets the current one.
     const as = (key) => (key && family(key) === fam ? key : LATEST[fam])
-    const low =
+    const same = (list) =>
       Object.entries(t.main).reduce((s, [key, p]) => s + cost(p, as(key)), 0) +
-      agents.reduce((s, a) => s + cost(a.rest, as(a.mainModelAtStart), W), 0)
-    const high = low + agents.reduce((s, a) => s + extra(a) * PRICES[pricedAs(as(a.mainModelAtStart))][2], 0) / 1e6
-    baselines[fam] = { low, high, savingLow: low - measured.cost, savingHigh: high - measured.cost }
+      list.reduce((s, a) => s + cost(a.rest, as(a.mainModelAtStart), W), 0)
+    const low = same(workers)
+    const high = same(agents) + agents.reduce((s, a) => s + extra(a) * PRICES[pricedAs(as(a.mainModelAtStart))][2], 0) / 1e6
+    const versions = [...new Set([...Object.keys(t.main), ...agents.map((a) => a.mainModelAtStart)].map(as))]
+    baselines[fam] = { versions, low, high, savingLow: low - measured.cost, savingHigh: high - measured.cost }
   }
   return {
     measured,
     byModel: t.byModel,
     byRole: t.byRole,
     agentCount: agents.length,
+    unpriced: Object.keys(t.byModel).some((key) => !pricedAs(key)),
     mainFamily: t.mainModel && family(t.mainModel),
-    tokensOneSession: { low: sameTokens, high: sameTokens + oneSessionExtra },
+    tokensOneSession: { low: sameTokens(workers), high: sameTokens(agents) + oneSessionExtra },
     baselines,
   }
+}
+
+// What the savings history (bin/savings) keeps of a session.
+export function historyEntry(s) {
+  const range = (b) => [b.low, b.high]
+  const { opus, fable } = s.baselines
+  return { ...s.measured, comparable: !s.unpriced, opus: range(opus), fable: range(fable) }
 }
 
 export function money(x) {
@@ -237,17 +256,52 @@ export function verdict(b) {
   const range = (x, y) => (x === y ? `~${x}%` : `${Math.min(x, y)}–${Math.max(x, y)}%`)
   if (lo >= 0 && hi >= 0) return `saves ${range(lo, hi)}`
   if (lo < 0 && hi < 0) return `costs ${range(-lo, -hi)} more`
-  return `saves between ${Math.min(lo, hi)}% and ${Math.max(lo, hi)}% (too close to call)`
+  return `from ${-Math.min(lo, hi)}% more to ${Math.max(lo, hi)}% less`
 }
 
-export function statusLine(s, baseline) {
+// The families Tierwise is compared with, the main session's own first.
+function compared(s) {
+  return s.mainFamily === 'fable' ? ['fable', 'opus'] : ['opus', 'fable']
+}
+
+// Without agents the session is its own one-model baseline, so there is nothing to compare yet.
+function undelegated(s, fam) {
+  return s.agentCount === 0 && fam === s.mainFamily
+}
+
+function span(low, high, format) {
+  const [a, b] = [format(low), format(high)]
+  return a === b ? a : `${a}–${b}`
+}
+
+const UNKNOWN = 'a model was not recognised' // it counts as $0, so any saving would be overstated
+
+export function statusLine(s) {
   if (!s.measured.requests) return undefined
-  const fam = baseline === 'main' || !baseline ? s.mainFamily ?? 'opus' : baseline
-  const b = s.baselines[fam]
-  const measured = `Tierwise ${money(s.measured.cost)} measured`
-  if (!b) return measured
-  if (s.agentCount === 0 && fam === s.mainFamily) return `${measured} · no delegation yet`
-  return `${measured} · all-${NAMES[fam]} est. ${money(b.low)}–${money(b.high)} · ${verdict(b)}`
+  if (s.unpriced) return `Tierwise ${money(s.measured.cost)} measured · no comparison: ${UNKNOWN}`
+  const parts = compared(s).map((fam) => {
+    const b = s.baselines[fam]
+    return undelegated(s, fam) ? 'no delegation yet' : `all-${NAMES[fam]} est. ${span(b.low, b.high, money)}, ${verdict(b)}`
+  })
+  return [`Tierwise ${money(s.measured.cost)} measured`, ...parts].join(' · ')
+}
+
+// Tierwise and each one-model estimate side by side, as aligned lines of text.
+function comparisonTable(s) {
+  const tokenRange = span(s.tokensOneSession.low, s.tokensOneSession.high, compact)
+  const rows = [
+    ['', 'Cost', 'Tokens', 'Result for Tierwise'],
+    ['Tierwise (measured)', money(s.measured.cost), compact(s.measured.tokens), ''],
+    ...compared(s).map((fam) => {
+      const b = s.baselines[fam]
+      const versions = b.versions.map((key) => key.split('-').slice(1).join('.')).filter(Boolean).join('/')
+      const name = `all-${NAMES[fam]}${versions && ` ${versions}`}${fam === s.mainFamily ? ' (main)' : ''}`
+      const result = s.unpriced ? `unknown: ${UNKNOWN}` : undelegated(s, fam) ? 'no delegation yet' : verdict(b)
+      return [name, span(b.low, b.high, money), tokenRange, result]
+    }),
+  ]
+  const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)))
+  return rows.map((r) => `  ${r.map((cell, i) => cell.padEnd(widths[i])).join('  ')}`.trimEnd())
 }
 
 // The panel, as lines of text. `strong` marks headings, `dim` marks notes.
@@ -271,7 +325,7 @@ export function panelLines(s) {
   for (const [key] of models) {
     const priced = pricedAs(key)
     if (!priced) {
-      lines.push({ text: `  ${key}: model not recognised, counted at $0, so the savings below are overstated.`, dim: true })
+      lines.push({ text: `  ${key}: model not recognised, counted at $0, so savings cannot be stated.`, dim: true })
     } else if (priced !== key) {
       lines.push({ text: `  ${modelName(key)}: version not in the price list, priced as ${modelName(priced)}.`, dim: true })
     }
@@ -280,22 +334,22 @@ export function panelLines(s) {
   for (const [role, x] of Object.entries(s.byRole).sort((a, b) => b[1].cost - a[1].cost)) {
     lines.push({ text: `  ${role.padEnd(26)} ${money(x.cost).padStart(7)} · ${compact(x.tokens)} tokens · ${x.requests} req` })
   }
-  lines.push({ text: '' }, { text: 'Estimated: the same work on one model, in one session', strong: true })
-  for (const fam of ['opus', 'fable']) {
-    const b = s.baselines[fam]
-    const mine = fam === s.mainFamily ? ' (your main model)' : ''
-    lines.push({ text: `  all-${NAMES[fam]}${mine}: ${money(b.low)}–${money(b.high)} → Tierwise ${verdict(b)}` })
-  }
-  lines.push({
-    text: `  Tokens: ${compact(m.tokens)} measured · one session est. ${compact(s.tokensOneSession.low)}–${compact(s.tokensOneSession.high)}`,
-  })
+  lines.push(
+    { text: '' },
+    { text: 'Compared with one model doing the same work, in one session (estimated)', strong: true },
+    ...comparisonTable(s).map((text) => ({ text })),
+    { text: '  Speed and quality are not measured in a session. The published evaluation compares both:', dim: true },
+    { text: `  ${EVALUATION}`, dim: true },
+    { text: '  By week and by project: /tierwise-savings history', dim: true },
+  )
   lines.push(
     { text: '' },
     { text: 'How the estimate works', strong: true },
-    { text: '  "The same work" means one model doing everything Tierwise did here, reviews included.', dim: true },
-    { text: '  Low end: the same tokens at that model\'s prices, without the start-up context of each subagent.', dim: true },
-    { text: '  High end: also what one growing session re-reads: the main context for each subagent request,', dim: true },
-    { text: '  and everything subagents read and wrote, again on every later request.', dim: true },
+    { text: '  Low end: without Tierwise\'s reviews, which a plain session would not run, and without the start-up', dim: true },
+    { text: '  context of each subagent. The other tokens are counted at that model\'s prices.', dim: true },
+    { text: '  On small tasks a plain session costs less than that: it also skips Tierwise\'s instructions.', dim: true },
+    { text: '  High end: reviews included, and also what one growing session re-reads: the main context for each', dim: true },
+    { text: '  subagent request, and everything subagents read and wrote, again on every later request.', dim: true },
     { text: `  Versions: the main session's own, or else the current one (${modelName(LATEST.opus)}, ${modelName(LATEST.fable)}).`, dim: true },
     { text: '  Not modelled: another model\'s thinking length, retries or success rate.', dim: true },
   )

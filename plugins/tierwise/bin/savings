@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""What Tierwise cost and saved over time, by week and by project, from the sessions recorded on this machine.
+
+  savings [--weeks N] [--project NAME|PATH] [--json]    the last N weeks (default 8)
+  savings --record                                      take in a session's totals (stdin: JSON, from the mod)
+
+Kept in <Claude config folder>/tierwise/history/; delete that folder to start again. Nothing is sent anywhere.
+"""
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mlib import history  # noqa: E402
+from mlib.common import hook_input  # noqa: E402
+
+
+def weeks(text):
+    n = int(text)
+    if not 1 <= n <= 520:
+        raise argparse.ArgumentTypeError("between 1 and 520")
+    return n
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--weeks", type=weeks, default=8)
+    ap.add_argument("--project")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--record", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args()
+    if a.record:
+        return 0 if history.record(hook_input()) else 1
+    s = history.summarise(a.weeks, a.project)
+    print(json.dumps(s, indent=2) if a.json else history.report(s))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

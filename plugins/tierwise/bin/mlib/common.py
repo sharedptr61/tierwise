@@ -38,20 +38,37 @@ def tier_at_least(tier, floor):
 
 # ---------------------------------------------------------------- processes
 
-def run(argv, cwd=None, timeout=60, stdin=None):
-    """Run argv; return (exit code, stdout, stderr). Never raises for a failed command."""
+def run(argv, cwd=None, timeout=60, stdin=None, errors="replace", raw=False):
+    """Run argv; return (exit code, stdout, stderr). Never raises for a failed command.
+
+    raw keeps carriage returns in stdout, which otherwise read as line ends."""
     try:
-        p = subprocess.run(argv, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout)
-        return p.returncode, p.stdout, p.stderr
+        p = subprocess.run(argv, cwd=cwd, input=None if stdin is None else stdin.encode(), capture_output=True,
+                           timeout=timeout)
+        out, err = p.stdout.decode("utf-8", errors), p.stderr.decode("utf-8", errors)
+        return p.returncode, out if raw else out.replace("\r\n", "\n").replace("\r", "\n"), err
     except FileNotFoundError as e:
         return 127, "", str(e)
     except subprocess.TimeoutExpired as e:
-        out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+        out = e.stdout.decode("utf-8", errors) if isinstance(e.stdout, bytes) else (e.stdout or "")
         return 124, out, f"timed out after {timeout}s"
 
 
-def git(root, *args, timeout=30):
-    return run(["git", "-C", root, *args], timeout=timeout)
+def git(root, *args, timeout=30, errors="replace", raw=False):
+    # File names as they are, not "\\303\\266"-quoted, so that a name outside ASCII still matches its file.
+    return run(["git", "-C", root, "-c", "core.quotePath=false", *args], timeout=timeout, errors=errors,
+               raw=raw)
+
+
+def git_names(root, *args):
+    """File names from a git command that takes -z, each exactly as it is on disk, even one that is not UTF-8."""
+    code, out, _ = run(["git", "-C", root, *args], timeout=30, errors="surrogateescape", raw=True)
+    return [os.fsdecode(f.encode("utf-8", "surrogateescape")) for f in out.split("\0") if f] if code == 0 else []
+
+
+def shown(name):
+    """A file name as text on one line: quoted when it holds a line break, or anything else that is not printable."""
+    return name if name.isprintable() else json.dumps(name)
 
 
 def git_root(cwd):
@@ -91,20 +108,17 @@ def snapshot(root):
 
 
 def untracked(root):
-    code, out, _ = git(root, "ls-files", "--others", "--exclude-standard")
-    return sorted(line for line in out.splitlines() if line and not line.startswith(".tierwise/")) if code == 0 else []
+    return sorted(f for f in git_names(root, "ls-files", "-z", "--others", "--exclude-standard")
+                  if not f.startswith(".tierwise/"))
 
 
 def changed_files(root, base, untracked_at_start=()):
     """Files that differ from the task base, plus files untracked since the task started."""
     files = set()
     if base:
-        code, out, _ = git(root, "diff", "--name-only", base)
-        if code == 0:
-            files.update(out.split("\n"))
+        files.update(git_names(root, "diff", "--name-only", "-z", base))
     else:  # repository without commits: every tracked or untracked file counts
-        code, out, _ = git(root, "ls-files")
-        files.update(out.split("\n"))
+        files.update(git_names(root, "ls-files", "-z"))
     files.update(set(untracked(root)) - set(untracked_at_start))
     return sorted(f for f in files if f and not _ignored(f))
 
@@ -144,7 +158,7 @@ def glob_regex(pattern):
         else:
             out += re.escape(pattern[i])
             i += 1
-    rx = re.compile(f"^{out}$", re.IGNORECASE)
+    rx = re.compile(rf"^{out}\Z", re.IGNORECASE | re.DOTALL)
     _glob_cache[pattern] = rx
     return rx
 
@@ -190,7 +204,13 @@ def load_config(root):
     if path and os.path.exists(path):
         try:
             with open(path) as f:
-                cfg = deep_merge(cfg, json.load(f))
+                own = json.load(f)
+            if not isinstance(own, dict):
+                raise ValueError("the file must hold one JSON object")
+            wrong = sorted(k for k, v in own.items() if isinstance(cfg.get(k), dict) and not isinstance(v, dict))
+            cfg = deep_merge(cfg, {k: v for k, v in own.items() if k not in wrong})
+            if wrong:
+                cfg["_error"] = f"{path}: {', '.join(wrong)} must be an object, as in Tierwise's template"
         except (OSError, ValueError) as e:
             cfg["_error"] = f"{path}: {e}"
     return cfg
@@ -202,8 +222,20 @@ def mdir(root, *parts):
     return os.path.join(root, ".tierwise", *parts)
 
 
+def _private_dir(root):
+    """.tierwise/ holds the user's requests: other accounts on the computer have no business in it."""
+    path = mdir(root)
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    try:
+        if not os.path.islink(path) and os.stat(path).st_mode & 0o077:  # never the mode of a folder elsewhere
+            os.chmod(path, 0o700)
+    except OSError:  # it belongs to someone else
+        pass
+
+
 def ensure_layout(root):
     """Create .tierwise/ and keep it out of git through .git/info/exclude (never a tracked file)."""
+    _private_dir(root)
     for sub in ("plans", "briefs", "reports", "specs", "backups"):
         os.makedirs(mdir(root, sub), exist_ok=True)
     for name, head in (("ledger.md", "# tierwise ledger\n\nAppend-only. One to three lines per event.\n\n"),
@@ -238,7 +270,7 @@ def load_state(root):
 @contextlib.contextmanager
 def locked_state(root):
     """Read-modify-write state.json under an exclusive lock; written atomically."""
-    os.makedirs(mdir(root), exist_ok=True)
+    _private_dir(root)
     with open(mdir(root, ".lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = load_state(root)

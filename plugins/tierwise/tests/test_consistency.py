@@ -8,7 +8,7 @@ from helpers import PLUGIN
 
 SKILLS = {d for d in os.listdir(os.path.join(PLUGIN, "skills")) if os.path.isfile(os.path.join(PLUGIN, "skills", d, "SKILL.md"))}
 AGENTS = {f[:-3] for f in os.listdir(os.path.join(PLUGIN, "agents")) if f.endswith(".md")}
-USER_ONLY = {"terse", "commit-message", "debt", "compress-memory"}
+USER_ONLY = {"doctor", "terse", "commit-message", "debt", "compress-memory"}
 
 
 def text_files():
@@ -69,6 +69,31 @@ class Consistency(unittest.TestCase):
         for skill in USER_ONLY:
             fm, _ = frontmatter(os.path.join(PLUGIN, "skills", skill, "SKILL.md"))
             self.assertEqual(fm.get("disable-model-invocation"), "true", skill)
+
+    def test_the_rules_added_in_1_2_0_are_stated(self):
+        rules = [
+            ("skills/finish/SKILL.md", "No answer means keep"),
+            ("skills/finish/SKILL.md", "never committed are not deleted"),
+            ("skills/finish/SKILL.md", "deferred findings"),
+            ("skills/execute/SKILL.md", "git switch -c"),
+            ("skills/execute/SKILL.md", "closing checks"),
+            ("skills/execute/SKILL.md", "its worktree holds commits only"),
+            ("skills/brainstorm/SKILL.md", "that message is the design"),
+            ("skills/brainstorm/SKILL.md", "a proposed design the user can accept"),
+            ("skills/brainstorm/SKILL.md", "when the choice between them is real"),
+            ("agents/planner.md", "the function or section"),
+            ("templates/plan.md", "the function or section"),
+            ("agents/reviewer.md", "just below and just above"),
+            ("agents/builder.md", "global git configuration"),
+            ("skills/orchestrate/SKILL.md", "run one search of your own"),
+            ("skills/compress-memory/SKILL.md", "check-compressed"),
+        ]
+        dropped = [("skills/brainstorm/SKILL.md", "ask one open question"), ("agents/planner.md", "with line ranges"),
+                   ("templates/plan.md", "b.py:40-80")]
+        for rel, phrase in rules + dropped:
+            with self.subTest(file=rel, phrase=phrase), open(os.path.join(PLUGIN, rel)) as f:
+                text = f.read().replace("*", "").replace("`", "")
+                (self.assertNotIn if (rel, phrase) in dropped else self.assertIn)(phrase, text)
 
     def test_preloaded_skills_carry_no_effort(self):
         # A skill preloaded into an agent must not change that agent's pinned effort.
