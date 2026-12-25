@@ -174,7 +174,8 @@ _OWN_SETUP = re.compile(r"(?:^|[;&|(\n]|\b(?:then|do|else)\b)\s*(?:source|\.|for
 _LOOK = ("import sys, os; here = os.getcwd(); "
          "sys.path = [p for p in sys.path if p and os.path.abspath(p) != here]; "
          "import importlib.util, importlib.machinery as m; name = sys.argv[1].split('.')[0]; "
-         "sys.exit(not (m.PathFinder.find_spec(name, [here]) or importlib.util.find_spec(name)))")
+         "sys.exit(not (m.PathFinder.find_spec(name, [here, *filter(None, sys.argv[2].split(os.pathsep))]) or "
+         "importlib.util.find_spec(name)))")
 
 
 def unresolved(cmd, root):
@@ -207,7 +208,8 @@ def unresolved(cmd, root):
         elif not shutil.which(word):
             gone.append(word)
         elif re.fullmatch(r"python[\d.]*", word) and words[i + 1:i + 2] == ["-m"] and i + 2 < len(words) and not moved:
-            if run([word, "-c", _LOOK, words[i + 2]], cwd=root, timeout=20)[0] == 1:
+            # PYTHONPATH is searched too, but not set: it may name the project, whose os.py would run as Python starts.
+            if run(["env", "-u", "PYTHONPATH", word, "-c", _LOOK, words[i + 2], os.environ.get("PYTHONPATH", "")], cwd=root, timeout=20)[0] == 1:
                 gone.append(f"Python module {words[i + 2]}")
     return gone
 
