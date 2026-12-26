@@ -299,6 +299,7 @@ class StoppedAgents(Base):
             (NO_CREDITS, "rate_limit", "stopped by a usage limit"),
             ("You've hit your 5-hour limit · resets 9:50pm (Europe/Istanbul)", "rate_limit", "resets 9:50pm"),
             ("API Error: Can't reach the API server — check your connection.", "server_error", "stopped by an API error"),
+            ("You've reached your Fable 5.2 limit", None, "stopped by a usage limit"),
             ("", "unknown", "stopped by an API error"),
         ]:
             with self.subTest(text):

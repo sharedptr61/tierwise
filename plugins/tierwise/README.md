@@ -34,9 +34,9 @@ Without the mod (hooks only), a `UserPromptSubmit` hook adds the same card from 
 | Each prompt | `classify-risk --hook` | Classifies the prompt and adds the routing card; on the first code task it creates `.claude/tierwise.json` and `.tierwise/` |
 | Before an agent starts | `guard-spawn pre-agent` | Checks the agent's model, effort, caps and budget; refuses a start that breaks them, with the reason |
 | When a builder starts | `guard-spawn subagent-start` | Tells it which commit holds the task's code, how to bring its worktree there, and which files are not committed |
-| Before a file edit | `guard-spawn pre-write` | Keeps the planner and read-only agents to their folders; at R3, holds edits until the plan exists |
+| Before a file edit | `guard-spawn pre-write` | Opens a task if none is open, so that the change is checked at the end; keeps the planner and read-only agents to their folders; at R3, holds edits until the plan exists |
 | Before an agent reports back | `guard-spawn pre-handback` | Checks the report has its five fields |
-| Before a shell command | `guard-spawn pre-bash` | Stops read-only agents from running commands that change files or git state |
+| Before a shell command | `guard-spawn pre-bash` | Stops read-only agents from running commands that change files or git state; if no task is open, notes the files a command may write, so that they are checked at the end |
 | When an agent stops | `guard-spawn subagent-stop` | Records in the ledger which model the agent ran on, and a review if its report was accepted and says `done` |
 | When an agent dies on an API error | `guard-spawn stop-failure` | Records why (Claude's safeguards, a usage limit, another error), so the gate can explain it |
 | When the session tries to finish | `run-checks --gate` | Runs the checks the change needs and can block finishing while they fail (see below) |
@@ -54,7 +54,7 @@ Without the mod (hooks only), a `UserPromptSubmit` hook adds the same card from 
 
 **`/tierwise:doctor`**, only when you run it, starts your check commands, once you have confirmed them in `.claude/tierwise.json`, and sends one tiny request per model alias to see which ones your account can use (less than $0.01 at list prices when measured).
 
-`.tierwise/state.json` and the review packages in `.tierwise/reports/` contain your request, up to 20,000 characters, and what you add during the task, so that reviewers can check the work against it. Credentials that the secret scan recognises are removed first; it cannot recognise every kind. `.tierwise/` is readable only by you.
+`.tierwise/state.json` and the review packages in `.tierwise/reports/` contain your request, up to 20,000 characters, and what you add during the task, and your last few messages before it, so that reviewers can check the work against it. Credentials that the secret scan recognises are removed first; it cannot recognise every kind. `.tierwise/` is readable only by you.
 
 Nothing else is read, written or sent. Tierwise never changes Claude Code's settings files.
 

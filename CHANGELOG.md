@@ -19,6 +19,11 @@ All notable changes to Tierwise are recorded here. The format follows [Keep a Ch
 - The estimate no longer claims a saving on small tasks that a plain session would do for less. Its low end now leaves out Tierwise's own reviews, the principal's included, and a range that crosses zero is shown as "from 23% more to 10% less".
 - Without Fable access, the planner that takes over on Opus runs at the effort the card names, no longer always at `max`, and the failed start does not use up the task's one replan or one of its principal calls.
 - "Implement it" after a talk about a high-risk change keeps that change's risk tier. Before, the go-ahead started a normal-risk task, without the plan and the security review.
+- At the highest risk tier, "yes" or another short reply no longer lifts the rule that the plan comes first, and "no plan" holds for the whole task, up to the risk it was said about. A planner that wrote no new plan does not lift it either.
+- After the gate gives up on a task, the next request takes over its unreviewed changes and its risk tier. Before, they were never reviewed.
+- A change to files of the highest risk (`risk.R3`) gets that tier's reviews, however harmless the request sounded. "Implement it" after a question about a risky change is rated like the question.
+- At the highest risk tier the routing card and the skills name Opus for builders. Before, Claude started them without a model and you saw "R3 core logic is not delegated below Opus". Such a call is now moved to Opus; in auto mode, where a hook may not change a call, it is sent back once with the fix.
+- When Claude edits a file and no task is open, for example after "sounds good, go for it", the edit opens one, also when a shell command made it (a file counts when the command names it). Before, such changes got no checks and no reviews.
 - A five-hour usage limit no longer rules Fable out for the rest of the week.
 - In a session inside a linked git worktree, the review package holds the task's request and all its commits, and the planner's plan is recorded. Before, all three were missing.
 - `git checkout` and "bring the commit into this checkout" no longer rate a task as highest risk, as a shop's checkout does.

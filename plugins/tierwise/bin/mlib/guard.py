@@ -18,7 +18,7 @@ from datetime import datetime
 
 from .common import (EFFORTS, changed_files, git, git_root, ledger, load_config, load_state, locked_state, main_root,
                      max_effort, mdir, short, task_active, tier_at_least, untracked, week_key)
-from .flow import LIMIT_TEXT, REVIEW_EFFORT, failure
+from .flow import LIMIT_TEXT, REVIEW_EFFORT, failure, mark_turn, open_task_for_edit
 
 POLICY = {
     "scout": {"models": ["haiku"], "efforts": ["low", "medium"], "writes": ".tierwise/reports/"},
@@ -140,9 +140,9 @@ def pre_agent(inp):
     if name == "builder":
         m = model or "sonnet"
         if tier == "R3" and m != "opus":
-            return deny("R3 core logic is not delegated below Opus: implement it inline, or spawn the builder "
-                        "with model: opus.")
-        if m == "haiku" and tier_at_least(tier, "R2"):
+            updates["model"] = "opus"
+            notes.append("at R3 builders run on Opus")
+        elif m == "haiku" and tier_at_least(tier, "R2"):
             return deny(f"no Haiku edits at {tier}; use the default (Sonnet).")
 
     # Efforts
@@ -264,7 +264,7 @@ def r3_plan_first(inp):
     state = load_state(root) if root else {}
     task = state.get("task") or {}
     if not task_active(state) or task.get("tier") != "R3" or task.get("plan") or \
-            not (state.get("card") or {}).get("plan"):
+            task.get("noPlan") == "R3" or not task.get("needsPlan", (state.get("card") or {}).get("plan")):
         return None
     ti = inp.get("tool_input") or {}
     path = ti.get("file_path") or ti.get("notebook_path") or ""
@@ -276,10 +276,31 @@ def r3_plan_first(inp):
                 "prompt to tierwise.")
 
 
+def open_task(inp):
+    cwd = inp.get("cwd") or "."
+    root = main_root(cwd)
+    ti = inp.get("tool_input") or {}
+    folder, name = os.path.split(os.path.join(cwd, ti.get("file_path") or ti.get("notebook_path") or ""))
+    if not root or git_root(cwd) != root:
+        return None  # in a linked worktree the base would be the wrong commit
+    state = load_state(root)
+    if task_active(state) and state["task"].get("phase") != "verified" and not state["task"].get("byEdit"):
+        return None
+    rel = os.path.relpath(os.path.join(os.path.realpath(folder), name), os.path.realpath(root))
+    if rel.split(os.sep)[0] in ("..", ".", ".git", ".tierwise") or rel == os.path.join(".claude", "tierwise.json"):
+        return None
+    return open_task_for_edit(root, [rel]) if git(root, "check-ignore", "-q", "--", rel)[0] != 0 else None
+
+
 def pre_write(inp):
     caller = inp.get("agent_type") or ""
     if not caller:
-        return r3_plan_first(inp)
+        note = open_task(inp)
+        out = r3_plan_first(inp)
+        if note:
+            out = out or {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
+            out["hookSpecificOutput"]["additionalContext"] = note
+        return out
     name = short(caller) if caller.startswith("tierwise:") else None
     allowed = POLICY.get(name, {}).get("writes") if name else None
     if not allowed:
@@ -309,8 +330,20 @@ MUTATING = re.compile(
 REDIRECT = re.compile(r"(?<![0-9&])>>?\s*(?!/dev/null|&)\S")
 
 
+# A command of the main session that may write a file: a redirect into one, an editor, or a script given inline.
+MAY_WRITE = re.compile(r"(?<![0-9&])>{1,2}[ \t]*(?!&|/dev/)[^\s>]|\btee\b|\b(?:sed|perl)\b[^|;\n]*\s-\w*i|"
+                       r"\b(?:python[\d.]*|node|ruby|perl)\s+-(?:\s|c|e|$)|\b(?:python[\d.]*|node|bash|sh)\s*<<|"
+                       r"(?:^|[;&|\n]\s*)(?:cp|mv|install|patch|truncate|dd)\b|\bgit\s+apply\b", re.M)
+
+
 def pre_bash(inp):
     caller = inp.get("agent_type") or ""
+    if not caller:
+        command = (inp.get("tool_input") or {}).get("command") or ""
+        root = main_root(inp.get("cwd") or ".") if MAY_WRITE.search(command[:4000]) else None
+        if root and git_root(inp.get("cwd") or ".") == root:
+            mark_turn(root, command)
+        return None
     if short(caller) not in READ_ONLY_AGENTS or not caller.startswith("tierwise:"):
         return None
     cmd = (inp.get("tool_input") or {}).get("command") or ""
@@ -594,11 +627,13 @@ def subagent_stop(inp, failed=None):
             else:
                 tries = (notes.get(kind) or {}).get("tries", []) + [at]
                 notes[kind] = {**review_note(info, failed), "at": at, "tries": tries, "times": len(tries)}
-        if name == "planner" and info["handback"] and task_active(s):
+        if name == "planner" and info["handback"] and info["status"] == "done" and task_active(s):
             # A session in a linked worktree has its planner write there, not in the main checkout.
             folders = {os.path.join(r, ".tierwise", "plans") for r in (root, git_root(inp.get("cwd") or ".") or root)}
             plans = sorted((os.path.join(d, p) for d in folders if os.path.isdir(d) for p in os.listdir(d)
                             if p.endswith(".md")), key=os.path.getmtime)
+            # An older file is another task's plan.
+            plans = [p for p in plans if os.path.getmtime(p) >= (started or 0) - 1]
             if plans:
                 s["task"]["plan"] = os.path.relpath(plans[-1], root)
                 s["task"]["phase"] = "plan"

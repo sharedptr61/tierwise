@@ -84,9 +84,9 @@ class PreAgent(GuardBase):
         self.start(tier="R1")
         self.assertEqual(updated(self.spawn("tierwise:reviewer"))["effort"], "medium")
 
-    def test_builder_below_opus_denied_at_r3(self):
+    def test_builder_below_opus_refused_at_r3_in_auto_mode(self):
         self.start(tier="R3")
-        self.assertEqual(decision(self.spawn("tierwise:builder")), "deny")
+        self.assertEqual(decision(self.spawn("tierwise:builder", permission_mode="auto")), "deny")
         self.assertIsNone(self.spawn("tierwise:builder", model="opus"))
 
     def test_haiku_builder_denied_at_r2(self):
@@ -175,7 +175,9 @@ class PreWriteAndHandback(GuardBase):
 
     def test_builder_and_main_session_unrestricted(self):
         self.assertIsNone(self.write_by("tierwise:builder", "app/core.py"))
-        self.assertIsNone(guard.pre_write({"cwd": self.root, "tool_input": {"file_path": "app/core.py"}}))
+        edit = {"cwd": self.root, "tool_input": {"file_path": "app/core.py"}}
+        self.assertNotEqual(decision(guard.pre_write(edit) or {}), "deny")
+        self.assertIsNone(guard.pre_write(edit))
 
     def test_report_contract(self):
         good = "STATUS: done\nCHANGED: app/core.py\nCHECKS: unit pass\nRISKS: none\nREPORT: none"
@@ -232,6 +234,565 @@ class R3PlanFirst(GuardBase):
             s["task"]["phase"] = "verified"  # an unfinished R3 task would pass its tier on
         self.start("Add a CSV exporter to app/core.py")
         self.assertIsNone(self.edit_main("app/core.py"))
+
+
+    LOGIN = "Add password login to the shop"
+
+    def held(self):
+        return decision(self.edit_main("app/core.py") or {}) == "deny"
+
+    def test_a_go_ahead_does_not_lift_the_plan(self):
+        for after in ("yes", "ok", "yes, go ahead", "Implement it", "Rename the button too, then go"):
+            with self.subTest(after):
+                self.start(self.LOGIN)
+                self.start(after)
+                self.assertTrue(self.held())
+
+    def test_no_plan_holds_for_the_whole_task(self):
+        self.start(self.LOGIN + ", no plan")
+        self.start("Implement it")
+        self.assertFalse(self.held())
+        self.start(self.LOGIN)
+        self.start("yes, don't make a plan")
+        self.assertFalse(self.held())
+        with locked_state(self.root) as s:
+            s.clear()
+        self.start(self.LOGIN)
+        self.start("yes, no plan")
+        self.assertFalse(self.held())
+        self.start("Make a plan first, then implement it")
+        self.start("Can you just implement it without a plan?")
+        self.assertFalse(self.held())
+
+    def test_a_go_ahead_plans_at_the_effort_of_the_risk(self):
+        self.start(self.LOGIN)
+        self.start("Implement it")
+        self.assertEqual(load_state(self.root)["card"]["plannerEffort"], "max")
+
+    def test_a_planner_without_a_new_plan_does_not_lift_the_hold(self):
+        old = self.write(".tierwise/plans/old.md", "# old\n")
+        os.utime(old, (time.time() - 9000,) * 2)
+        for status, fresh, held in (("done", False, True), ("blocked", True, True), ("done", True, False)):
+            with self.subTest(status=status, fresh=fresh):
+                self.start(self.LOGIN)
+                if fresh:
+                    self.write(".tierwise/plans/new.md", "# new\n")
+                path = os.path.join(self.tmp, f"p{status}{fresh}.jsonl")
+                with open(path, "w") as f:
+                    f.write(json.dumps({"type": "assistant", "timestamp": stamp(), "message": {
+                        "model": "claude-opus-5-6", "usage": {"output_tokens": 5}, "content": [
+                            {"type": "tool_use", "name": "SubagentHandback",
+                             "input": {"message": REPORT.replace("STATUS: done", f"STATUS: {status}")}}]}}) + "\n")
+                guard.subagent_stop({"cwd": self.root, "agent_type": "tierwise:planner", "agent_transcript_path": path})
+                self.assertEqual(self.held(), held)
+
+    def test_a_task_the_gate_gave_up_on_keeps_its_risk_and_its_changes(self):
+        first = self.start(self.LOGIN)["task"]
+        self.write("app/login.py", "x = 1\n")
+        with locked_state(self.root) as s:
+            s["task"].update(phase="blocked", gateBlocks=8, plan=".tierwise/plans/p.md")
+        task = self.start("Fix the failing test in app/view.py")["task"]
+        self.assertEqual((task["tier"], task["base"], task["untracked"], task["gateBlocks"], task["plan"]),
+                         ("R3", first["base"], first["untracked"], 0, ".tierwise/plans/p.md"))
+        self.assertIn(self.LOGIN, task["earlierPrompts"])
+
+    def test_a_question_about_a_risky_change_rates_its_go_ahead(self):
+        question = "How should we add OAuth login to the web app?"
+        self.start(question)
+        self.start("option 2")
+        task = self.start("Implement it")["task"]
+        self.assertEqual(task["tier"], "R3")
+        self.assertIn(question, task["earlierPrompts"])
+        with locked_state(self.root) as s:
+            s["task"]["phase"] = "closed"
+        self.start(question)
+        self.assertEqual(self.start("Add a CSV exporter for the monthly sales figures to app/core.py")["task"]["tier"], "R1")
+
+    def test_what_counts_as_a_go_ahead(self):
+        risky = "Should we add OAuth login?"
+        for talk, tier in ((["How does the report work?", risky, "Implement it"], "R3"),
+                           ([risky, "yes", "Great, please change that so they live in a cookie instead"], "R3"),
+                           ([risky, "Add a CSV export"], "R1"),
+                           ([risky, "Add a CSV export so that users can download the report"], "R1"),
+                           ([risky, "Create a CSV exporter and add it to the menu"], "R1"),
+                           ([risky, "Ok, please go ahead!"], "R3"), ([risky, "Sounds good. Implement it"], "R3"),
+                           ([risky, "Please proceed with the implementation"], "R3"),
+                           ([risky, "Add this button to the report page"], "R1"),
+                           ([risky, "What would the settings page look like for people who use the app daily?",
+                             "Implement it"], "R3"), ([risky, "Implement it in app/accounts.py"], "R3"),
+                           ([risky, "Go ahead and implement it the way you proposed"], "R3"),
+                           ([risky, "Yes, add it"], "R3"), ([risky, "option 2", "Go ahead and build it with cookies"], "R3"),
+                           (["Add a CSV exporter to app/core.py", risky, "Implement it"], "R3")):
+            with self.subTest(talk):
+                with locked_state(self.root) as s:
+                    s.clear()
+                for prompt in talk:
+                    self.start(prompt)
+                self.edit_main("app/core.py")
+                self.assertEqual(load_state(self.root)["task"]["tier"], tier)
+
+    def test_the_first_edit_after_a_yes_to_a_risky_question_is_held(self):
+        for reply in ("yes", "Yes, go ahead", "Do it"):
+            with self.subTest(reply):
+                with locked_state(self.root) as s:
+                    s.clear()
+                self.start("Should we add OAuth login?")
+                self.assertFalse(load_state(self.root).get("task"))
+                self.assertFalse(self.start(reply).get("task"))
+                self.assertTrue(self.held())
+                self.assertEqual(load_state(self.root)["task"]["tier"], "R3")
+                self.assertEqual(self.start("Implement it")["task"]["tier"], "R3")
+                self.assertTrue(self.held())
+
+    def test_no_plan_said_with_the_yes_counts(self):
+        self.start("Should we add OAuth login?")
+        self.start("Sounds good, go for it, no plan")
+        self.start("Implement it")
+        self.assertFalse(self.held())
+        self.assertEqual(load_state(self.root)["task"]["tier"], "R3")
+
+    def test_which_questions_propose_a_change(self):
+        for question, held in (("Should we use OAuth for login?", True), ("switch the sessions to JWT?", True),
+                               ("What would OAuth login look like?", True), ("How do we add OAuth login?", True),
+                               ("Show me how to add OAuth login", True), ("Where should OAuth login live?", True),
+                               ("Does it make sense to add OAuth login?", True),
+                               ("Which library is best for adding OAuth login?", True), ("How does the login work?", False),
+                               ("Is the deploy done?", False), ("What does the deploy script do?", False),
+                               ("Do we want a login with OAuth?", True),
+                               ("Did the deploy work?", False), ("Does the login support SSO?", False),
+                               ("Why did the deploy build fail?", False)):
+            with self.subTest(question):
+                with locked_state(self.root) as s:
+                    s.clear()
+                self.start(question)
+                self.start("great")
+                self.assertFalse(load_state(self.root).get("task"))
+                self.assertEqual(self.held(), held)
+
+    def test_an_edit_after_a_finished_task_of_lower_risk_opens_a_new_one(self):
+        for tier, question, new in (("R0", "What about a CSV export?", "R1"), ("R1", "Should we add OAuth login?", "R3"),
+                                    ("R1", "What about a CSV export?", None), ("R3", "What about a CSV export?", None)):
+            with self.subTest(tier=tier, question=question):
+                with locked_state(self.root) as s:
+                    s.clear()
+                old = self.start("Add a CSV exporter to app/core.py")["task"]["id"]
+                with locked_state(self.root) as s:
+                    s["task"].update(phase="verified", tier=tier, needsPlan=False)  # its plan is done
+                self.start(question)
+                self.start("Sounds good, go for it")
+                self.assertEqual(self.held(), new == "R3")
+                task = load_state(self.root)["task"]
+                self.assertEqual(task["id"] != old, new is not None)
+                self.assertEqual(task["tier"], new or tier)
+
+    def test_a_finished_r3_task_does_not_cover_the_next_risky_change(self):
+        old = self.start(self.LOGIN + ", no plan")["task"]["id"]
+        with locked_state(self.root) as s:
+            s["task"]["phase"] = "verified"
+        self.start("Should we migrate the database to Postgres?")
+        self.start("Yes, go ahead")
+        self.assertTrue(self.held())
+        new = load_state(self.root)["task"]["id"]
+        self.assertNotEqual(new, old)
+        with locked_state(self.root) as s:  # that one is done too, and its question answered
+            s["task"].update(phase="verified", noPlan="R3")
+        self.assertFalse(self.held())
+        self.assertEqual(load_state(self.root)["task"]["id"], new)
+
+    def test_only_a_clear_yes_raises_a_running_task(self):
+        for reply, tier in (("ok", "R1"), ("great, thanks", "R1"), ("Sounds good, go for it", "R3"), ("yes please", "R3")):
+            with self.subTest(reply):
+                with locked_state(self.root) as s:
+                    s.clear()
+                self.git("checkout", "-q", ".")
+                self.start("Add a CSV exporter to app/core.py")
+                self.write("app/core.py", "x = 1\n")
+                self.start("What would happen if we added OAuth login?")
+                self.start(reply)
+                self.assertEqual(load_state(self.root)["task"]["tier"], tier)
+
+    def test_a_held_edit_keeps_its_risk_whatever_is_said_next(self):
+        self.start("Should we add OAuth login?")
+        self.start("Sounds good, go for it")
+        self.assertTrue(self.held())
+        self.start("Create the accounts table first")
+        self.assertTrue(self.held())
+
+    def test_a_note_in_the_docs_is_not_held_by_a_pending_question(self):
+        self.start("Should we add OAuth login?")
+        self.assertNotEqual(decision(self.edit_main("CLAUDE.md") or {}), "deny")
+        self.start("yes")
+        self.assertTrue(self.held())
+
+    def changed(self):
+        task = load_state(self.root)["task"]
+        return [f for f in flow.changed_files(self.root, task["base"], task.get("untracked", [])) if f.startswith(("app", "test", "Dock"))]
+
+    def test_a_task_opened_later_still_covers_the_edits_before_it(self):
+        self.start("Fix the typo in app/core.py")
+        self.write("app/old.py", "x = 1\n")
+        with locked_state(self.root) as s:
+            s["task"].update(phase="verified", tier="R1")
+            s["verification"] = {"changedAt": time.time() + 1}
+        self.edit_main("app/report.py")
+        self.write("app/report.py", "x = 1\n")
+        os.utime(os.path.join(self.root, "app/report.py"), (time.time() + 9,) * 2)
+        self.edit_main("app/auth/login.py")
+        self.assertEqual(load_state(self.root)["task"]["tier"], "R3")
+        self.assertIn("app/report.py", self.changed())
+
+    def test_a_task_after_a_checked_one_starts_fresh(self):
+        self.start("Fix the typo in app/core.py")
+        self.write("app/old.py", "x = 1\n")
+        with locked_state(self.root) as s:
+            s["task"].update(phase="verified", tier="R1")
+            s["verification"] = {"changedAt": time.time() + 1}
+        self.edit_main("app/auth/login.py")
+        self.assertEqual(self.changed(), [])
+
+    def test_files_pulled_after_a_finished_task_do_not_pass_its_risk_on(self):
+        self.start(self.LOGIN + ", no plan")
+        with locked_state(self.root) as s:
+            s["task"]["phase"] = "verified"
+            s["verification"] = {"changedAt": time.time() - 60}
+        self.write("app/pulled.py", "x = 1\n")
+        self.assertEqual(self.start("Fix the typo in app/core.py")["task"]["tier"], "R1")
+
+    def test_a_test_written_first_is_part_of_the_risky_task(self):
+        self.start("Should we add OAuth login?")
+        self.start("Sounds good, go for it")
+        self.assertNotEqual(decision(self.edit_main("tests/test_login.py") or {}), "deny")
+        self.assertEqual(load_state(self.root)["task"]["tier"], "R0")
+        self.write("tests/test_login.py", "x = 1\n")
+        self.assertTrue(self.held())
+        task = load_state(self.root)["task"]
+        self.assertEqual(task["tier"], "R3")
+        self.assertIn("tests/test_login.py", self.changed())
+        self.assertIn("Should we add OAuth login?", task["earlierPrompts"])
+
+    def shell(self, *paths, command=None):
+        """The session changes files with a shell command, which no edit hook sees."""
+        command = command or "cat >> " + " ".join(paths) + " <<'E'\nx = 1\nE"
+        guard.pre_bash({"cwd": self.root, "tool_input": {"command": command}})
+        for path in paths:
+            self.write(path, "x = 1\n")
+
+    def test_changes_made_in_the_shell_open_a_task_at_the_end(self):
+        for question, path, tier in (("What about a CSV export?", "app/export.py", "R1"),
+                                     ("Should we add OAuth login?", "app/users.py", "R3"),
+                                     ("What about a CSV export?", "app/auth/token.py", "R3"),
+                                     ("What about a readme?", "README2.md", "R0")):
+            with self.subTest(path):
+                with locked_state(self.root) as s:
+                    s.clear()
+                self.start(question)
+                self.start("Sounds good, go for it")
+                self.write("app/mine.py", "the user's own\n")
+                self.shell(path)
+                said = flow.gate(self.root, {"cwd": self.root}) or {}
+                task = load_state(self.root)["task"]
+                self.assertEqual(task["tier"], tier)
+                self.assertIn(path, self.changed() + [path] * (tier == "R0"))
+                self.assertNotIn("app/mine.py", self.changed())
+                self.assertEqual("tierwise:reviewer" in said.get("reason", "") or "principal" in said.get("reason", ""),
+                                 tier != "R0")
+                self.assertFalse(self.held())  # the code exists: what the reviews find must be fixable
+                os.unlink(os.path.join(self.root, path))
+
+    def ends(self):
+        said = flow.gate(self.root, {"cwd": self.root})
+        return said, load_state(self.root).get("task")
+
+    def test_what_the_session_did_not_write_opens_no_task(self):
+        for command, path in (("git pull", "app/auth/theirs.py"), ("git add Dockerfile && git commit -m x", "Dockerfile"),
+                              ("grep -n x app/core.py 2>/dev/null", "app/core.py"),
+                              ("cat > /tmp/notes.txt <<'E'\nx\nE", "app/core.py")):
+            with self.subTest(command):
+                with locked_state(self.root) as s:
+                    s.clear()
+                self.start("What about the latest changes?")
+                self.shell(command=command)
+                self.write(path, "changed = 1\n")
+                self.assertEqual(self.ends(), (None, None))
+                self.git("stash", "-qu")
+
+    def test_committing_the_users_own_new_file_opens_no_task(self):
+        self.write("Dockerfile", "FROM x\n")
+        self.start("What about the latest changes?")
+        self.shell(command="git add Dockerfile && git commit -m 'Add image\n\nCo-Authored-By: x <noreply@example.invalid>'")
+        self.git("add", "Dockerfile")
+        self.git("commit", "-qm", "Add image")
+        self.assertEqual(self.ends(), (None, None))
+
+    def test_the_reviewer_reads_the_messages_in_order(self):
+        self.start("What about a CSV export?")
+        self.start("Sounds good, go for it")
+        self.edit_main("app/core.py")
+        task = load_state(self.root)["task"]
+        self.assertEqual((task["earlierPrompts"], task["prompt"]), (["What about a CSV export?"], "Sounds good, go for it"))
+
+    def test_the_commands_of_a_turn_are_forgotten_at_its_end(self):
+        self.start("How does the report work?")
+        self.shell(command="python3 -c \"open('app/core.py').read()\"")
+        self.assertEqual(self.ends(), (None, None))
+        self.write("app/core.py", "x = 3\n")  # the user's edit, before a turn that no prompt hook sees
+        self.assertEqual(self.ends(), (None, None))
+
+    def test_other_ways_to_write_count(self):
+        for command in ("sed -i s/a/b/ app/core.py", "cd app && sed -i s/a/b/ core.py", "echo x | tee app/core.py",
+                        "python3 - <<'E'\nopen('app/core.py', 'w').write('x')\nE"):
+            with self.subTest(command):
+                with locked_state(self.root) as s:
+                    s.clear()
+                self.start("What about a CSV export?")
+                self.shell(command=command)
+                self.write("app/core.py", "x = 1\n")
+                self.assertEqual(self.ends()[1]["tier"], "R1")
+                self.git("checkout", "-q", ".")
+
+    def test_an_acknowledged_question_does_not_hold_a_running_edit_task(self):
+        self.edit_main("app/core.py")
+        self.write("app/core.py", "x = 1\n")
+        self.start("What would happen if we added OAuth login?")
+        self.start("ok")
+        self.assertFalse(self.held())
+        self.assertEqual(load_state(self.root)["task"]["tier"], "R1")
+
+    def test_changes_the_session_committed_itself_count(self):
+        self.start("What about a CSV export?")
+        self.shell("app/export.py")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "export")
+        flow.gate(self.root, {"cwd": self.root})
+        self.assertEqual(self.changed(), ["app/export.py"])
+
+    def test_a_turn_that_only_looks_opens_no_task(self):
+        self.start("How does the report work?")
+        self.shell(command="ls")
+        self.assertIsNone(flow.gate(self.root, {"cwd": self.root}))
+        self.assertFalse(load_state(self.root).get("task"))
+        self.start("And the export?")  # what the user changes between two turns is theirs
+        self.write("app/mine.py", "x = 2\n")
+        self.shell(command="python3 report.py")
+        self.assertIsNone(flow.gate(self.root, {"cwd": self.root}))
+
+    def test_edits_of_an_interrupted_turn_stay_in_the_next_task(self):
+        self.start("Fix the typo in app/core.py")
+        self.write("app/old.py", "x = 1\n")
+        with locked_state(self.root) as s:
+            s["task"].update(phase="verified", tier="R1")
+            s["verification"] = {"changedAt": time.time() - 60}
+        self.edit_main("app/old.py")
+        self.start("Add a CSV exporter to app/export.py")
+        self.assertIn("app/old.py", self.changed())
+
+    def builder(self, mode, model=None):
+        ti = {"subagent_type": "tierwise:builder", "prompt": "Carry out the brief", "description": "Unit 1"}
+        return guard.pre_agent({"cwd": self.root, "permission_mode": mode, "tool_input": {**ti, **({"model": model} if model else {})}})
+
+    def test_a_builder_at_r3_is_moved_to_opus(self):
+        self.start(self.LOGIN)
+        for model in (None, "haiku"):
+            out = self.builder("default", model)
+            self.assertNotEqual(decision(out), "deny")
+            self.assertEqual(out["hookSpecificOutput"]["updatedInput"]["model"], "opus")
+        self.assertIsNone(self.builder("default", "opus"))
+
+    def test_in_auto_mode_the_guard_names_the_one_change(self):
+        self.start(self.LOGIN)
+        out = self.builder("auto")
+        self.assertEqual(decision(out), "deny")
+        self.assertIn("model: opus", out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIn("re-issue", out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNone(self.builder("auto", "opus"))
+
+    def test_the_card_names_the_builder_model_for_the_risk(self):
+        for tier, name in (("R3", "builder(opus, independent units)"), ("R1", "builder(sonnet, independent units)")):
+            prompt = self.LOGIN if tier == "R3" else "Add a CSV exporter to app/core.py"
+            self.assertIn(name, route(prompt, load_config(self.root))["agents"])
+
+    def test_the_mark_of_a_shell_command_stays_out_of_git_and_holds_no_secret(self):
+        secret = "ghp_" + "a1B2" * 9
+        self.shell(command=f"TOKEN={secret} python3 - <<'E'\nE")
+        self.assertIn(".tierwise/", self.git("status", "--ignored", "--short"))
+        self.assertNotIn("?? .tierwise", self.git("status", "--short"))
+        with open(os.path.join(self.root, ".tierwise", "state.json")) as f:
+            self.assertNotIn(secret, f.read())
+
+    def test_a_shell_change_before_an_edit_is_part_of_the_task(self):
+        self.start("What about a CSV export?")
+        self.shell("app/report.py")
+        self.edit_main("app/main.py")
+        self.write("app/main.py", "x = 1\n")
+        flow.gate(self.root, {"cwd": self.root})
+        self.assertEqual(self.changed(), ["app/main.py", "app/report.py"])
+
+    def test_a_shell_change_of_an_interrupted_turn_is_part_of_the_next_task(self):
+        self.start("What about a CSV export?")
+        self.shell("app/report.py")
+        self.start("Add a CSV exporter to app/main.py")
+        self.assertEqual(self.changed(), ["app/report.py"])
+
+    def test_a_declined_edit_after_a_finished_r3_task_passes_nothing_on(self):
+        self.start(self.LOGIN + ", no plan")
+        self.write("app/login.py", "x = 1\n")
+        with locked_state(self.root) as s:
+            s["task"].update(phase="verified", plan=".tierwise/plans/old.md")
+            s["verification"] = {"changedAt": time.time() + 1}
+        self.edit_main("app/core.py")  # declined
+        task = self.start("Add a CSV exporter to app/export.py")["task"]
+        self.assertEqual((task["tier"], task["plan"]), ("R1", None))
+
+    def test_a_long_command_is_read_quickly(self):
+        began = time.time()
+        self.shell(command="sed -n p x\n" * 8000)
+        self.assertLess(time.time() - began, 3)
+
+    def test_every_changed_file_rates_a_task_opened_by_an_edit(self):
+        self.edit_main("tests/test_export.py")
+        self.assertEqual(load_state(self.root)["task"]["tier"], "R0")
+        self.write("tests/test_export.py", "x = 1\n")
+        self.write("app/export.py", "x = 1\n")
+        flow.gate(self.root, {"cwd": self.root})
+        self.assertEqual(load_state(self.root)["task"]["tier"], "R1")
+
+    def test_a_declined_edit_passes_no_risk_on(self):
+        self.edit_main("app/auth/login.py")
+        self.assertEqual(self.start("Never mind. Add a CSV exporter to app/core.py")["task"]["tier"], "R1")
+
+    def test_the_first_edit_shows_the_detected_commands(self):
+        path = os.path.join(self.root, ".claude", "tierwise.json")
+        if os.path.exists(path):
+            os.unlink(path)
+        self.start("Should we add OAuth login?")
+        self.start("yes")
+        first = self.edit_main("app/core.py")
+        self.assertEqual(decision(first), "deny")  # the note must survive a refused edit
+        self.assertIn("confirm", first["hookSpecificOutput"]["additionalContext"])
+
+    def test_a_long_prompt_is_read_quickly(self):
+        began = time.time()
+        self.start("Should we add OAuth login?")
+        self.start("\n" * 20000 + "x")
+        self.assertLess(time.time() - began, 5)
+
+    def test_other_talk_opens_no_task(self):
+        for question, reply in (("How does the report work?", "yes"), ("Did the deploy work?", "ok thanks"),
+                                ("Did the deploy work?", "yes"), ("Should we add OAuth login?", "ok, what is in the footer?"),
+                                ("Should we add OAuth login?", "ok thanks")):
+            with self.subTest(question=question, reply=reply):
+                with locked_state(self.root) as s:
+                    s.clear()
+                self.start(question)
+                self.assertFalse(self.start(reply).get("task"))
+
+    def test_a_question_does_not_raise_a_task_under_way(self):
+        self.start("Add a CSV exporter to app/core.py")
+        self.write("app/core.py", "x = 1\n")
+        self.start("Did the deploy work?")
+        self.assertEqual(self.start("Implement it with a header row")["task"]["tier"], "R1")
+
+    def test_a_risky_question_in_an_open_task_raises_it_when_agreed_to(self):
+        for changed in (False, True):
+            for reply in ("Implement it", "yes"):
+                with self.subTest(changed=changed, reply=reply):
+                    with locked_state(self.root) as s:
+                        s.clear()
+                    self.git("checkout", "-q", ".")
+                    self.start("Add a CSV exporter to app/core.py")
+                    if changed:
+                        self.write("app/core.py", "x = 1\n")
+                    self.start("Should we add OAuth login?")
+                    self.assertEqual(load_state(self.root)["task"]["tier"], "R1")
+                    self.start(reply)
+                    self.assertEqual(load_state(self.root)["task"]["tier"], "R3")
+                    self.assertTrue(self.held())
+
+    def test_an_edit_without_a_task_opens_one(self):
+        for question, path, tier, held in (
+                ("Should people be able to reset their account by an e-mailed link?", "app/core.py", "R1", False),
+                ("How does the report work?", "app/auth/login.py", "R3", False),
+                ("Should we add OAuth login?", "app/core.py", "R3", True), ("Is the readme right?", "README.md", "R0", False)):
+            with self.subTest(question):
+                with locked_state(self.root) as s:
+                    s.clear()
+                self.start(question)
+                self.start("Sounds good, go for it")
+                self.assertFalse(load_state(self.root).get("task"))
+                self.assertEqual(decision(self.edit_main(path) or {}) == "deny", held)
+                task = load_state(self.root)["task"]
+                self.assertEqual((task["tier"], task["phase"]), (tier, "route"))
+                self.assertIn(question, task["earlierPrompts"] + [task["prompt"]])
+
+    def test_an_edit_opens_no_task_where_none_belongs(self):
+        self.start("How does the report work?")
+        for path in (".tierwise/notes.md", ".claude/tierwise.json", os.path.join(self.tmp, "elsewhere.py")):
+            self.edit_main(path)
+            self.assertFalse(load_state(self.root).get("task"), path)
+        first = self.start("Add a CSV exporter to app/core.py")["task"]["id"]
+        self.edit_main("app/core.py")
+        self.assertEqual(load_state(self.root)["task"]["id"], first)
+
+    def test_an_old_question_is_forgotten(self):
+        self.start("Should we add OAuth login?")
+        with locked_state(self.root) as s:
+            s["question"]["at"] -= 4000
+        self.assertEqual(self.start("Implement it")["task"]["tier"], "R1")
+
+    def test_no_plan_covers_only_the_risk_it_was_said_about(self):
+        self.start("Add a CSV exporter to app/core.py, no plan")
+        self.start(self.LOGIN)
+        self.assertTrue(self.held())
+
+    def test_a_plan_can_be_asked_for_again(self):
+        self.start(self.LOGIN + ", no plan")
+        self.start("Make a plan first, then implement it")
+        self.assertTrue(self.held())
+
+    def test_a_question_about_the_plan_does_not_waive_it(self):
+        self.start(self.LOGIN)
+        for prompt in ("Why is there no plan yet?", "There is no plan yet, write one first", "Do not start without a plan"):
+            self.start(prompt)
+            self.assertTrue(self.held(), prompt)
+
+    def test_a_request_that_wants_a_plan_keeps_it(self):
+        for prompt in (self.LOGIN + ", but do not start without a plan", "We have no plan to drop old clients. " + self.LOGIN):
+            with locked_state(self.root) as s:
+                s.clear()
+            self.start(prompt)
+            self.assertTrue(self.held(), prompt)
+
+    def test_a_task_opened_by_an_earlier_version_keeps_its_hold(self):
+        self.start(self.LOGIN)
+        with locked_state(self.root) as s:
+            del s["task"]["needsPlan"], s["task"]["noPlan"]
+        self.assertTrue(self.held())
+        self.start("yes")
+        self.assertTrue(self.held())
+
+    def test_discarded_changes_do_not_pass_a_risk_on(self):
+        self.start(self.LOGIN)
+        with locked_state(self.root) as s:
+            s["task"]["phase"] = "blocked"
+        self.assertEqual(self.start("Add a CSV exporter to app/core.py")["task"]["tier"], "R1")
+
+    def test_a_takeover_keeps_who_wrote_the_code(self):
+        self.start(self.LOGIN)
+        self.write("app/login.py", "x = 1\n")
+        with locked_state(self.root) as s:
+            s["task"].update(phase="blocked", authorModel="claude-fable-5-2")
+        self.assertEqual(self.start("Fix the failing test in app/view.py")["task"]["authorModel"], "claude-fable-5-2")
+
+    def test_risky_files_raise_the_tier_at_the_end(self):
+        self.start("Add a CSV exporter to app/core.py")
+        self.write("PASS", "")
+        self.write("app/billing/charge.py", "x = 1\n")
+        said = flow.gate(self.root, {"cwd": self.root})["reason"]
+        self.assertIn("tierwise:security-reviewer", said)
+        self.assertEqual(load_state(self.root)["task"]["tier"], "R3")
+        self.assertFalse(self.held())  # the code exists: what the reviews find must be fixable
+        self.start("Also add a header row to it")
+        self.assertFalse(self.held())
 
 
 def stamp(ago=0):

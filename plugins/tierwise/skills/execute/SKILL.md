@@ -18,7 +18,7 @@ Scripts: `B=${CLAUDE_SKILL_DIR}/../../bin`. The plan is `task.plan` in `.tierwis
 ## Each unit
 
 1. Record the base: `git rev-parse HEAD` (or the task base for the first unit).
-2. Route it as the plan says: dependent work inline (you, test first with `tierwise:tdd`); an independent, specified unit with an acceptance check to `tierwise:builder` with a brief from `templates/brief.md` saved under `.tierwise/briefs/`. Commit first what a builder needs: its worktree holds commits only. Point to files; never paste the plan or your history. Builders run in parallel only when their files do not overlap (at most three).
+2. Route it as the plan says: dependent work inline (you, test first with `tierwise:tdd`); an independent, specified unit with an acceptance check to `tierwise:builder` (at R3 always with `model: opus`) with a brief from `templates/brief.md` saved under `.tierwise/briefs/`. Commit first what a builder needs: its worktree holds commits only. Point to files; never paste the plan or your history. Builders run in parallel only when their files do not overlap (at most three).
 3. Read the report. `blocked` or `partial`: add the missing context, split the unit, or rule on a plan defect; never re-send it unchanged.
 4. Review by tier: at R2 and R3 after each unit; at R0 and R1 the units fold into one final review. Build the package with `$B/review-package --base <unit base>` and give the reviewer only its path, the unit's brief and the plan's global constraints. Do not tell the reviewer what to ignore.
 5. Findings come back as Critical, Important or Minor. Check each against the code (`reference/review.md` in the orchestrate skill). Minor findings go to the ledger as deferred.

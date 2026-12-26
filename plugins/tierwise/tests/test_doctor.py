@@ -130,7 +130,7 @@ class Doctor(RepoTest):
     def test_a_command_that_sets_up_its_own_tools_is_let_through(self):
         for cmd in ("source .venv/bin/activate && pytest-x -q", ". ./env.sh; pytest-x", "PATH=node_modules/.bin:$PATH jest-x",
                     "export PATH=x:$PATH; jest-x", "for f in a b; do echo $f; done", "echo $((1+2))",
-                    "case x in x) true;; esac", "t() { true; }; t", "set -e\nsource .venv/bin/activate\npytest-x"):
+                    "case x in x) true;; esac", "PYTHONPATH=src python3 -m no_such_pkg", "t() { true; }; t", "set -e\nsource .venv/bin/activate\npytest-x"):
             with self.subTest(cmd):
                 self.assertEqual(doctor.unresolved(cmd, self.root), [])
         for cmd in ("CI=1 pytest-x -q", "pytest-x .", "true && pytest-x . "):

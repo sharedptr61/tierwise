@@ -8,7 +8,6 @@ Tierwise's aim: the quality of the strongest models where it matters, at a fract
 - **Research breadth.** Close the remaining gap to all-Fable research on coverage of sources.
 
 ## Later
-- Raise a task's risk tier from the files it changed, not only from the request.
 - Less overhead on small tasks, where Tierwise now costs more than plain Opus.
 - A larger evaluation: more tasks, more runs per approach, interactive sessions that exercise the hooks and the check gate, and Opus 5.6 and Sonnet 5.6.
 - User-editable model prices for the savings panel, for when list prices change.

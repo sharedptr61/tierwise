@@ -70,7 +70,9 @@ OVERRIDE_EFFORT = re.compile(r"(?:^|[.,;!]\s*|\b(?:and|then)\s+)(?:use|at|with|r
                              r"(?:\s+effort)?|\beffort\s*[:=]\s*(low|medium|high|xhigh|max)\b|"
                              r"(?:^|[.,;!]\s*|\buse\s+)(max|xhigh) effort\b|"
                              r"\b(?:at|with)\s+(low|medium|high|xhigh|max)(?:\s+effort)?\s*(?:[.!;]|$)", re.IGNORECASE)
-OVERRIDE_NO_PLAN = re.compile(r"\b(?:no plan|skip (?:the )?plan(?:ning)?|without (?:a )?plan|don'?t plan)\b", re.I)
+OVERRIDE_NO_PLAN = re.compile(r"\b(?:no plan|skip (?:the )?plan(?:ning)?|without (?:a )?plan|don'?t (?:plan|make a plan))\b", re.I)
+NO_PLAN_REMARK = re.compile(r"\bwhy\b|\bis there\b|\bthere(?:'s| is| was) no plan|\bno plans? (?:to|for)\b|"
+                            r"\b(?:not|never|don'?t)\b[^.]{0,30}\bwithout (?:a )?plan", re.I)  # about the plan, not a wish to skip it
 OVERRIDE_PLAN = re.compile(r"\b(?:make|write|with) a plan\b|\bplan (?:it|this) first\b", re.I)
 OVERRIDE_NO_BUILDERS = re.compile(r"\b(?:skip|no|without) (?:the )?builders?\b", re.I)
 
@@ -162,7 +164,8 @@ def route(prompt, cfg, changed=(), label=None, sg_installed=None):
         cls, tier = "feature", max_tier(tier, "R2")
 
     plan = cls in cfg.get("planner", {}).get("planClasses", [])
-    if OVERRIDE_NO_PLAN.search(prompt or ""):
+    no_plan = bool(OVERRIDE_NO_PLAN.search(prompt or "")) and not NO_PLAN_REMARK.search(prompt or "")
+    if no_plan:
         plan = False
     elif OVERRIDE_PLAN.search(prompt or "") and cls in CODE_CLASSES:
         plan = True
@@ -191,6 +194,8 @@ def route(prompt, cfg, changed=(), label=None, sg_installed=None):
         "class": cls, "tier": tier, "source": source, "unclear": unclear, "plan": plan,
         "plannerEffort": planner_effort, "residentEffort": effort, "agents": agents, "tests": tests,
         "security": security, "skills": skills, "paths": paths, "underspecified": underspecified,
+        "noPlan": no_plan,
+        "wantsPlan": bool(OVERRIDE_PLAN.search(prompt or "")),
         "startsTask": cls in CODE_CLASSES, "effortOverride": effort_override,
     }
     r["card"] = card_text(r, sg_installed)
@@ -211,10 +216,10 @@ def _agents(cls, tier, plan, prompt):
         a.append("planner")
         if tier_at_least(tier, "R2"):
             a.append("reviewer(plan)")
-    if cls == "feature" and not OVERRIDE_NO_BUILDERS.search(prompt or ""):
-        a.append("builder(sonnet, independent units)")
+    if cls in ("feature", "high-risk") and not OVERRIDE_NO_BUILDERS.search(prompt or ""):
+        a.append(f"builder({'opus' if tier == 'R3' else 'sonnet'}, independent units)")
     if cls == "bulk" and not OVERRIDE_NO_BUILDERS.search(prompt or ""):
-        a.append("builder(haiku, per-file check)" if not tier_at_least(tier, "R2") else "builder(sonnet)")
+        a.append("builder(haiku, per-file check)" if not tier_at_least(tier, "R2") else f"builder({'opus' if tier == 'R3' else 'sonnet'})")
     if cls in ("local-fix", "investigation"):
         a.append("debugger(if checks fail twice)")
     if tier == "R1" and cls != "trivial-edit":

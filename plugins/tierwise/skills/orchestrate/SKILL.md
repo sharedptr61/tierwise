@@ -20,7 +20,7 @@ Scripts: `B=${CLAUDE_SKILL_DIR}/../../bin`. Templates: `${CLAUDE_SKILL_DIR}/../.
 | Trivial edits; dependent implementation | You, inline | A brief costs more than a small edit. |
 | Independent, specified unit with an acceptance check | `tierwise:builder` (Sonnet), own worktree | At most 3 at once; disjoint files. |
 | Mechanical batch with a per-file check, R0/R1 only | `tierwise:builder` with `model: haiku` | |
-| R3 core logic | You, or `tierwise:builder` with `model: opus` | Never below Opus. |
+| Any unit of an R3 task | You, or `tierwise:builder` with `model: opus` (pass it on the call) | Never below Opus. |
 | Code review | `tierwise:reviewer` (Opus) | Effort set by tier. |
 | Security review | `tierwise:security-reviewer` (Opus) | Never Fable. |
 | R3 diff review; disagreement; ladder rungs 3–4 | `tierwise:principal` (Fable) | At most 2 per task. |

@@ -6,8 +6,9 @@ import re
 import time
 
 from . import checks as C
+from .route import EDIT_VERBS
 from .common import (PLUGIN_ROOT, config_path, changed_files, git_root, ensure_layout, ledger, load_config, load_state, locked_state,
-                     max_tier, mdir, now_iso, prompt_hash, snapshot, task_active)
+                     max_tier, mdir, now_iso, paths_tier, prompt_hash, snapshot, task_active, tier_at_least)
 
 REQUIRED_REVIEWS = {"R0": [], "R1": ["code"], "R2": ["code", "security"], "R3": ["principal", "security"]}
 # When Fable wrote the code, an R3 code review goes to Opus (tierwise:reviewer at xhigh), never Fable reviewing itself.
@@ -119,60 +120,224 @@ def add_prompt(task, prompt):
             del later[:-LATER_PROMPTS]
 
 
+# "Implement it", "yes, go ahead", "option 2": the prompt gets its meaning from what was asked before. Either it is nothing
+# but a clear yes ("ok" and "great" may only acknowledge an answer), or a clause of it starts with an instruction about
+# "it"; "create X and add it to Y" speaks for itself.
+_YES = (r"(?:yes|yep|yeah|ok|okay|sure|great|good|perfect|sounds good|please|go ahead|do so|do (?:it|that|this)|proceed|"
+        r"go for it|let'?s go|thanks|thank you|with|the|implementation|option \w+|now|then|and|no plan|don'?t make a plan)")
+GO_AHEAD = re.compile(
+    r"(?i)^(?=.*\b(?:yes|yep|yeah|sure|go ahead|go for it|let'?s go|do so|do (?:it|that|this)|proceed|option \w+)\b)"
+    rf"\W*{_YES}(?:\W+{_YES})*\W*$|"
+    r"(?:^|[.,;:!\n]|\bgo ahead and)\s*(?:(?:yes|ok|okay|great|please|then|now|just|can you|could you)[\s,]+)*"
+    r"(?:implement|add|build|do|make|change|create|write|fix|apply|use|enable|introduce|support|integrate) "
+    r"(?:it|this|that|these|those|them)\b(?=\s*(?:$|[.,;:!?)]|(?:so|and|then|now|please|to|with|as|in|for|using|first|next|the way|like|exactly)\b))")
+QUESTION_SECONDS = 3600
+# "Did the deploy work?" and "how does the login work?" ask how things are. Every other question may lead to a change.
+ASKS_FACTS = re.compile(r"(?i)^\W*(?:did|does(?! it make sense)|was|were|has|had|why(?! not| don'?t))\b")
+# These rules only guess; what they miss is still rated by the files it changes, at the edit and at the gate.
+ASKS_TO_SEE = re.compile(r"(?i)^\W*(?:who|when|where|how (?:is|are)|explain|describe|show|list|find|summari[sz]e|how does|"
+                         r"(?:is|are) (?:the|our|my)|what does|can you see)\b")
+
+
+def proposed_tier(prompt, r):
+    """The tier a question lends to the work it may lead to."""
+    text = prompt or ""
+    seen = ASKS_TO_SEE.search(text) and not EDIT_VERBS.search(text) and not re.search(r"(?i)\bshould\b", text)
+    return "R0" if seen or ASKS_FACTS.search(text) else r["tier"]
+
+
+def question_before(state, prompt):
+    """The question of the last hour that this prompt answers or acts on, if it does."""
+    asked = state.get("question")
+    fresh = asked and time.time() - asked["at"] <= QUESTION_SECONDS
+    return asked if fresh and GO_AHEAD.search((prompt or "")[:2000]) else None
+
+
+def plan_rule(r, tier, before):
+    """needsPlan: at R3 the plan comes first. noPlan: the tier up to which the user said there need not be one."""
+    skip = before.get("noPlan")
+    if r.get("noPlan"):
+        skip = max_tier(skip, tier)
+    elif r.get("wantsPlan"):
+        skip = None
+    return {"needsPlan": bool(r["plan"] or before.get("needsPlan")), "noPlan": skip}
+
+
+def mark_turn(root, command):
+    """Before a shell command that may write, when no task is open: remember the tree and what the command names."""
+    state = load_state(root)
+    if task_active(state) and state["task"].get("phase") != "verified":
+        return
+    ensure_layout(root)  # keeps .tierwise/ out of git before the command itself may commit
+    fresh = None if state.get("turn") else snapshot(root)
+    command = C.mask_secrets(command, load_config(root))
+    with locked_state(root) as s:
+        turn = s.setdefault("turn", {"base": fresh[0], "untracked": fresh[1], "names": []} if fresh else state["turn"])
+        turn["names"] = sorted({*turn["names"], *re.findall(r"[\w.@+-]+", command)})
+
+
+def shell_changes(root, turn):
+    """The files the session's commands changed: changed since mark_turn, and named by one of the commands.
+
+    A pull, a commit, or a file the user saves meanwhile is not the session's change.
+    shortcut: misses files a script writes without the command naming them, revisit if that proves common."""
+    return [f for f in changed_files(root, turn["base"], turn["untracked"])
+            if os.path.basename(f) in turn["names"] and f not in turn["untracked"]]
+
+
+def unseen_edits(root, state):
+    """Whether the task on record has edits that no gate has passed."""
+    t = state["task"] if task_active(state) else {}
+    files = changed_files(root, t.get("base"), t.get("untracked", [])) if t else []
+    if files and t.get("phase") == "verified":  # an edit was asked for, and was not declined
+        return bool(t.get("edited")) and last_change_time(root, files) > state.get("verification", {}).get("changedAt", 0)
+    return bool(files)
+
+
+def open_task_for_edit(root, files, turn=None):
+    """The session edits a file and no task is open: open one, so the checks and reviews run however it was agreed.
+
+    A finished task goes on for its own risk; an edit of higher risk opens a new one. `turn` is the tree before
+    the edits, when a shell command made them and they are seen only at the end. Returns a note for the session."""
+    now = load_state(root)
+    last = now.get("question") or {}
+    if last and time.time() - last["at"] > QUESTION_SECONDS:
+        last = {}
+    cfg = load_config(root)
+    by_path = paths_tier(files, cfg) or "R1"
+    # A note or a test is not held; the question then waits for the first edit of the code.
+    risky = last.get("tier") == "R3" and by_path != "R0"
+    tier = "R3" if risky else by_path
+
+    def covered(s):
+        t = s["task"] if task_active(s) else {}
+        if t.get("phase") == "verified":
+            return not risky and tier_at_least(t.get("tier"), tier)
+        return t and not (risky and t.get("byEdit") and t.get("tier") == "R0")  # its tests were written first
+
+    if covered(now):
+        if now["task"].get("phase") == "verified" and not now["task"].get("edited"):
+            with locked_state(root) as s:
+                s["task"]["edited"] = True  # until the gate passes again
+        return None
+    ensure_layout(root)
+    note = ensure_config(root)
+    marked = turn or now.get("turn")  # commands of this turn may have changed files already
+    fresh = (marked["base"], marked["untracked"]) if marked else snapshot(root)
+    with locked_state(root) as s:
+        if covered(s):
+            return note
+        t = s["task"] if task_active(s) else {}
+        # Edits that no gate has seen yet belong to the new task, or nobody would review them.
+        unseen = unseen_edits(root, s)
+        base, untracked = (t.get("base"), t.get("untracked", [])) if unseen else fresh
+        said = [*t.get("earlierPrompts", []), t.get("prompt"), *t.get("laterPrompts", [])] if unseen else []
+        talk = last.get("talk", [])
+        asked = [last.get("prompt")] if last.get("prompt") not in talk else []  # older than the talk kept with it
+        said = [p for p in dict.fromkeys([*said, *asked, *talk]) if p] or [""]
+        if risky:
+            s.pop("question", None)  # answered
+        s["task"] = {"id": new_task_id(), "class": "local-fix", "tier": max_tier(tier, t.get("tier")) if unseen else tier,
+                     "phase": "route", "base": base, "untracked": untracked, "started": now_iso(), "prompt": said[-1],
+                     "plan": None, "needsPlan": risky, "noPlan": "R3" if turn else last.get("noPlan"), "byEdit": True,
+                     "authorModel": t.get("authorModel") if unseen else None, "counters": {}, "attempts": {},
+                     "earlierPrompts": said[:-1][-LATER_PROMPTS:], "earlierDropped": max(0, len(said) - 1 - LATER_PROMPTS),
+                     "rung": 0, "gateBlocks": 0, "reviews": {}}
+        s["inflight"] = {}
+        ledger(root, f"task {s['task']['id']} started: local-fix · {s['task']['tier']} · by an edit, no request had opened one")
+    return note
+
+
 def record_route(root, r, prompt, by):
     """Write the route to state.json; start a task when the prompt changes code. Returns extra notes."""
     notes = []
     ensure_layout(root)
+    asked = question_before(load_state(root), prompt)
     if r.get("startsTask"):
         note = ensure_config(root)
         if note:
             notes.append(note)
-    said = C.mask_secrets(prompt, load_config(root))  # what is written to disk
+    cfg = load_config(root)
+    said = C.mask_secrets(prompt, cfg)  # what is written to disk
     with locked_state(root) as s:
+        if task_active(s) and "needsPlan" not in s["task"]:  # opened by Tierwise 1.1.1, which kept this on the card
+            s["task"]["needsPlan"] = bool((s.get("card") or {}).get("plan"))
         s["card"] = {k: r[k] for k in ("class", "tier", "plan", "residentEffort", "plannerEffort", "source")}
         s["cardHash"], s["cardBy"], s["cardAt"] = prompt_hash(prompt), by, time.time()
         s["effortOverride"] = r.get("effortOverride")
+        last = s.pop("question", None)
+        turn = s.get("turn")  # left by an interrupted turn: its changes belong to the next task
+        rated = max_tier(r["tier"], asked["tier"] if asked else None)
         if r.get("startsTask"):
-            t = s.get("task")
+            t = s.get("task") or {}
             untouched = task_active(s) and t.get("phase") == "route" and not changed_files(
                 root, t.get("base"), t.get("untracked", []))
             if untouched:
                 ledger(root, f"task {t['id']} replaced: nothing had changed when a new task was routed")
             if not task_active(s) or untouched or t.get("phase") in ("verified", "blocked"):
-                base, untracked = snapshot(root)
-                # Nothing was changed for the earlier request, so this prompt may add to it, or replace it.
-                earlier = [*t.get("earlierPrompts", []), t.get("prompt") or "", *t.get("laterPrompts", [])] if untouched else []
+                # The gate gave up on a blocked task: its changes are still unreviewed, so the next task takes them over.
+                gave_up = t.get("phase") in ("verified", "blocked") and unseen_edits(root, s)
+                # Nothing was changed for an untouched request, so this prompt may add to it, or replace it.
+                from_before = t if (untouched and (t.get("needsPlan") or not t.get("byEdit"))) or gave_up else {}
+                if not from_before and asked:
+                    from_before = {"prompt": asked["prompt"], "noPlan": asked.get("noPlan")}
+                base, untracked = (t.get("base"), t.get("untracked", [])) if gave_up else (
+                    turn["base"], turn["untracked"]) if turn and shell_changes(root, turn) else snapshot(root)
+                s.pop("turn", None)
+                earlier = [*from_before.get("earlierPrompts", []), from_before.get("prompt") or "",
+                           *from_before.get("laterPrompts", [])]
                 earlier = [p for p in earlier if p]
                 dropped = max(0, len(earlier) - LATER_PROMPTS)  # never the first: it is usually the request itself
                 if dropped:
                     earlier = earlier[:1] + earlier[dropped + 1:]
-                dropped += (t.get("earlierDropped", 0) + t.get("laterDropped", 0)) if untouched else 0
+                dropped += from_before.get("earlierDropped", 0) + from_before.get("laterDropped", 0)
                 # "Implement it" after a talk about a login is still a login: the risk stays until that task is done.
-                tier = max_tier(t["tier"], r["tier"]) if untouched else r["tier"]
+                tier = max_tier(from_before.get("tier"), rated)
                 if tier != r["tier"]:
+                    if tier == "R3" and not r.get("effortOverride"):
+                        s["card"]["plannerEffort"] = cfg["planner"].get("effortR3", "max")
                     notes.append(f"[tierwise] This task stays {tier}, as rated from what was asked before: follow the "
-                                 f"{tier} rules for plan and reviews. If the new request has nothing to do with it, say so "
-                                 "to the user.")
+                                 f"{tier} rules for plan and reviews. If the new request has nothing to do with it, tell "
+                                 "the user, who can ask you to end the old task with `state close`.")
                 s["task"] = {"id": new_task_id(), "class": r["class"], "tier": tier,
                              "phase": "route", "base": base, "untracked": untracked, "started": now_iso(),
-                             "prompt": kept(said, PROMPT_CHARS), "plan": None, "counters": {}, "attempts": {},
+                             "prompt": kept(said, PROMPT_CHARS), "plan": t.get("plan") if gave_up and t["phase"] == "blocked" else None,
+                             **plan_rule(r, tier, from_before), "authorModel": t.get("authorModel") if gave_up else None,
+                             "counters": {}, "attempts": {},
                              "earlierPrompts": earlier, "earlierDropped": dropped,
                              "rung": 0, "gateBlocks": 0, "reviews": {}}
                 s["inflight"] = {}
                 ledger(root, f"task {s['task']['id']} started: {r['class']} · {tier} · by {by} "
                              f"({r['source']}) · \"{said[:80]}\"")
             else:
-                t["tier"] = max_tier(t["tier"], r["tier"])  # the prompt can raise the tier, never lower it
+                t["tier"] = max_tier(t["tier"], rated)  # the prompt can raise the tier, never lower it
+                t.update(plan_rule(r, t["tier"], t))
                 add_prompt(t, said)
                 ledger(root, f"task {t['id']} continues: prompt routed {r['class']} · {r['tier']}")
         elif task_active(s):
+            t = s["task"]
+            if asked and asked["tier"] == "R3" and t.get("tier") != "R3" \
+                    and t.get("phase") != "verified":  # "yes" to "should we add a login?"
+                t["tier"], t["needsPlan"], last = "R3", True, None  # answered
+                notes.append("[tierwise] This task is now R3, as rated from the question just agreed to: follow the R3 rules "
+                             "for plan and reviews.")
+            t.update(plan_rule(r, t.get("tier"), t))
             add_prompt(s["task"], said)
+        if not r.get("startsTask"):
+            # The riskiest question of the last hour counts: more talk about it does not make the work safer.
+            tier = proposed_tier(prompt, r)
+            keep = last and time.time() - last["at"] <= QUESTION_SECONDS and tier != "R3" and last["tier"] == "R3"
+            talk = ((last or {}).get("talk") or [])[-4:] + [kept(said, LATER_CHARS)]
+            s["question"] = {**last, "talk": talk} if keep else {
+                "talk": talk, "tier": tier, "prompt": kept(said, LATER_CHARS), "at": time.time()}
+            if r.get("noPlan"):
+                s["question"]["noPlan"] = "R3"
     return notes
 
 
 # ---------------------------------------------------------------- agents that were stopped
 
-LIMIT_TEXT = re.compile(r"(?i)fable limit|usage credits|weekly limit|rate.?limit|limit reached|hit your .{0,20}limit|"
+LIMIT_TEXT = re.compile(r"(?i)fable (?:[\d.]+ )?limit|usage credits|weekly limit|rate.?limit|limit reached|hit your .{0,20}limit|"
                         r"credit balance")
 
 
@@ -275,6 +440,15 @@ def missing_reviews(task, files, root):
 def gate(root, inp):
     """The Stop hook: run the selected checks; block while they fail or required reviews are missing."""
     state = load_state(root)
+    turn = state.get("turn")
+    if turn and git_root(inp.get("cwd") or root) == root:
+        in_shell = shell_changes(root, turn)
+        if in_shell:
+            open_task_for_edit(root, in_shell, turn)
+    if turn:
+        with locked_state(root) as s:
+            s.pop("turn", None)
+        state = load_state(root)
     if not task_active(state):
         return None
     task = state["task"]
@@ -288,9 +462,20 @@ def gate(root, inp):
     if not files:
         return None
     changed_at = last_change_time(work, files)
-    if task.get("phase") == "verified" and changed_at <= state.get("verification", {}).get("changedAt", 0):
+    if task.get("phase") == "verified" and not task.get("edited") and changed_at <= state.get("verification", {}).get("changedAt", 0):
         return None  # nothing changed since the last pass
     cfg = load_config(root)
+    # A change to files of the highest risk gets that tier's reviews, however harmless the request sounded.
+    by_files = paths_tier(files, cfg)
+    if task.get("byEdit") and by_files != "R3" and not tier_at_least(task["tier"], by_files or "R0"):
+        task["tier"] = by_files  # opened for its first file, but others followed
+        with locked_state(root) as s:
+            s["task"]["tier"] = by_files
+    if task["tier"] != "R3" and by_files == "R3":
+        ledger(root, f"task {task['id']}: tier {task['tier']} -> R3, because of the files it changed")
+        with locked_state(root) as s:
+            s["task"].update(tier="R3", noPlan="R3")  # the code exists: a plan first would only bar its fixes
+        task["tier"] = "R3"
     selected = C.select(cfg, files, task["tier"], task["class"], C.plan_checks(root, task.get("plan")))
     results, logdir = C.run_selected(work, selected, task.get("base"), files,
                                      timeout=cfg["caps"].get("checkTimeoutSeconds", 300), log_root=root)
@@ -352,6 +537,7 @@ def gate(root, inp):
             t["phase"], outcome = ("blocked" if capped else "verify" if failed else "review"), "release"
         else:
             t["phase"], t["gateBlocks"], outcome = "verified", 0, "pass"
+            t.pop("edited", None)
         rung, tier, phase = t["rung"], t["tier"], t["phase"]
         task_id = t["id"]
         fable_author = "fable" in (t.get("authorModel") or "")

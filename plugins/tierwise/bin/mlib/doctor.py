@@ -168,7 +168,7 @@ _BUILTINS = set(". : [ [[ cd command echo eval exec exit export false printf pwd
 
 
 # A virtual environment, a changed PATH, a function, a loop variable, arithmetic: what starts is known only by running it.
-_OWN_SETUP = re.compile(r"(?:^|[;&|(\n]|\b(?:then|do|else)\b)\s*(?:source|\.|for|case|select|function|alias|eval)\s|\bPATH=|\(\(|\w\s*\(\)")
+_OWN_SETUP = re.compile(r"(?:^|[;&|(\n]|\b(?:then|do|else)\b)\s*(?:source|\.|for|case|select|function|alias|eval)\s|\b(?:PYTHON)?PATH=|\(\(|\w\s*\(\)")
 
 # Run in the project, but with nothing imported from it: neither its own types.py nor what an import hook asks for.
 _LOOK = ("import sys, os; here = os.getcwd(); "
