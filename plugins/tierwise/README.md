@@ -18,7 +18,7 @@ The main session stays on Opus for the whole task, so its prompt cache is never 
 ## How it works
 
 1. **Route.** For each prompt you type, the mod (`hooks/register.js`) runs the routing rules (`bin/classify-risk`), asks Haiku for a label only when the rules are unclear, and adds a one-line routing card: class, risk tier (R0–R3), plan or not, the main session's effort, agents, tests, security checks and the process skills to load. It then sets the main session's effort on every request of that prompt. Effort changes kept the prompt cache in our measurements (Claude Code 2.1.332).
-2. **Enforce.** A `PreToolUse` guard (`bin/guard-spawn`) checks every Tierwise spawn: model map, review effort floors by tier, caps (one replan, two principal calls, three parallel builders), no Haiku edits at R2+, nothing below Opus for R3 core logic, depth one. The planner can write only under `.tierwise/plans/`, readers only under `.tierwise/reports/`. Every report must come back in a fixed form (STATUS, CHANGED, CHECKS, RISKS, REPORT) or it is sent back.
+2. **Enforce.** A `PreToolUse` guard (`bin/guard-spawn`) checks every Tierwise spawn: model map, review effort floors by tier, caps (one replan and two principal calls on Fable, later ones on Opus, except in auto mode, where a call cannot be corrected without an error; three parallel builders), no Haiku edits at R2+, nothing below Opus for R3 core logic, depth one. The planner can write only under `.tierwise/plans/`, readers only under `.tierwise/reports/`. Every report must come back in a fixed form (STATUS, CHANGED, CHECKS, RISKS, REPORT) or it is sent back.
 3. **Verify.** At every stop, the gate (`bin/run-checks --gate`) runs the checks the change needs (unit tests, type checks, a built-in secret scan, dependency and static analysis where configured), blocks completion with a short digest while they fail, walks the debugging ladder, and requires the reviews the risk tier calls for.
 4. **Remember.** `.tierwise/` in each project holds `state.json`, an append-only `ledger.md` (routes, the model each agent actually ran on, gate results), `decisions.md`, plans, briefs and reports. After compaction or a restart a hook points the session back at it.
 
@@ -32,7 +32,7 @@ Without the mod (hooks only), a `UserPromptSubmit` hook adds the same card from 
 | --- | --- | --- |
 | Session start, resume, compaction | `state hook session-start` | Points the session back at an open task in `.tierwise/state.json` |
 | Each prompt | `classify-risk --hook` | Classifies the prompt and adds the routing card; on the first code task it creates `.claude/tierwise.json` and `.tierwise/` |
-| Before an agent starts | `guard-spawn pre-agent` | Checks the agent's model, effort, caps and budget; refuses a start that breaks them, with the reason |
+| Before an agent starts | `guard-spawn pre-agent` | Checks the agent's model, effort and caps; refuses a start that breaks them, with the reason |
 | When a builder starts | `guard-spawn subagent-start` | Tells it which commit holds the task's code, how to bring its worktree there, and which files are not committed |
 | Before a file edit | `guard-spawn pre-write` | Opens a task if none is open, so that the change is checked at the end; keeps the planner and read-only agents to their folders; at R3, holds edits until the plan exists |
 | Before an agent reports back | `guard-spawn pre-handback` | Checks the report has its five fields |
@@ -139,10 +139,14 @@ On the first code-changing prompt in a repository Tierwise writes `.claude/tierw
 - `checks.syntax` and `checks.secrets` are built in and always on: the syntax check parses changed Python, JSON, TOML (Python 3.11+) and JavaScript (needs node) files; the secret scan reads added lines, with an entropy filter on generic assignments. `checks.affected` is optional: a fast command for the affected tests that reads `TIERWISE_CHANGED_FILES` (newline-separated paths). After a failed syntax or affected check the other non-security checks are reported as skipped.
 - `syntax.exclude` (path globs): files the syntax check skips, such as test fixtures that are broken on purpose. JSX in `.js` files and comments in `devcontainer.json` are tolerated without it.
 - `secrets.rules` (`id`, `regex`, optional `minEntropy`) and `secrets.allow` (`paths` globs, `regexes`): your own secret patterns and allowances. An allow regex is tested against the matched secret only, never the rest of the line, so a comment beside a real key cannot allowlist it; every match on a line is checked.
-- `caps.taskBudgetUsd`: once a task's measured cost reaches it, planner, principal and debugger spawns stop and Tierwise asks you; scouts, analysts, builders and reviewers still run. Needs the mod. A model whose ID names no Claude family (such as a Bedrock application inference profile) counts as $0, so the cap does not see it.
+- `caps.taskBudgetUsd`: off (`null`) by default, so no task stops for its cost. If you set an amount: once a task's measured cost reaches it, planner, principal and debugger spawns stop and Tierwise asks you; scouts, analysts, builders and reviewers still run. Needs the mod. A model whose ID names no Claude family (such as a Bedrock application inference profile) counts as $0, so the cap does not see it.
 - The ledger records every debugging-ladder climb (`ladder: task <id> rung <a> -> <b> ...`) beside each gate result. The ladder climbs only when a check fails the same way again (numbers such as line numbers and timings are ignored); a failure the check has not shown before counts as progress and restarts at rung 1, so fixing one bug and uncovering the next does not call in the debugger or the principal.
 - Static analysis (`sast`) runs Semgrep only with your project's own `.semgrep.yml`, with `--metrics off`: Tierwise never pulls rules from the Semgrep registry, which would send data about your project out.
-- `caps.*`: replans, principal calls, parallel builders, gate blocks, check timeout, the weekly Fable warning level.
+- `caps.*`: replans and principal calls on Fable, parallel builders, gate blocks, check timeout, a weekly Fable warning level (off by default).
+
+### Usage limits
+
+Tierwise never stops, waits or warns because of cost or usage. The limit of your Claude plan is Anthropic's, and no plugin can lift it. When it is reached, Claude Code waits and continues by itself after the reset, as long as the session stays open (`autoContinueAtUsageLimit`, on by default); after three such waits in a row it needs a prompt from you. Tierwise then starts again the reviews that the limit cut short.
 
 `.tierwise/` is excluded from git through `.git/info/exclude`; Tierwise changes no tracked file except `.claude/tierwise.json`, which it creates.
 

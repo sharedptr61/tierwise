@@ -6,7 +6,7 @@ effort: high
 
 # Amend a plan
 
-Use this when a plan exists and the change is local. If the change invalidates the plan's structure (units, ownership, the approach), stop: that is a replan, `tierwise:planner`, one per task without asking the user.
+Use this when a plan exists and the change is local. If the change invalidates the plan's structure (units, ownership, the approach), stop: that is a replan, `tierwise:planner`.
 
 1. Read the active plan (`task.plan` in `.tierwise/state.json`) and `.tierwise/decisions.md`.
 2. State the amendment in one sentence and the reason for it.

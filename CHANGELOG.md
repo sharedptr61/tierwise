@@ -2,6 +2,17 @@
 
 All notable changes to Tierwise are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.1] - 2026-12-29
+
+### Fixed
+- Tierwise no longer stops a task because of its cost. A default budget of $25 per task made it refuse the planner, the principal and the debugger, and told Claude to stop and ask you. `caps.taskBudgetUsd` is now off unless you set it.
+- More replans or principal calls than planned no longer stop the work: they run on Opus instead of Fable (in auto mode they stay on Fable, because a hook may not change a call there).
+- The review of a change that only deletes files counts. Before, the gate asked for it again and again, up to eight times.
+- A review that a usage limit cut short is started again when the session goes on, up to three times. Before, it stayed open.
+- No more notices about usage limits or weekly Fable use. The ledger still records them; `caps.fableWeeklyOutputTokensWarn` is off unless you set it.
+- The same notice is shown once, not at every stop, and missing scanners are named once per project. The ledger and `/tierwise:doctor` always name them.
+- Claude is told never to pause, ask or shorten the work because of cost or usage. When a check keeps failing, it goes on with everything else and gives the diagnosis in its final report. New check commands are confirmed there too, without a stop.
+
 ## [1.2.0] - 2026-12-25
 
 ### Added
@@ -105,6 +116,7 @@ First public release.
 - Supported on Ubuntu 22.04 and 24.04 LTS, tested in CI with Python 3.8, 3.10 and 3.12. Developed with Claude Code 2.1.332.
 - macOS and Windows are not supported in this release.
 
+[1.2.1]: https://github.com/sharedptr61/tierwise/releases/tag/v1.2.1
 [1.2.0]: https://github.com/sharedptr61/tierwise/releases/tag/v1.2.0
 [1.1.1]: https://github.com/sharedptr61/tierwise/releases/tag/v1.1.1
 [1.1.0]: https://github.com/sharedptr61/tierwise/commit/d1c1728c83ec94684713d81358924be5594d3fc2

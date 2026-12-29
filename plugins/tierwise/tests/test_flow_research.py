@@ -111,4 +111,4 @@ class Template(RepoTest):
         self.assertIn("affected", cfg["checks"])
         self.assertIsNone(cfg["checks"]["affected"])
         self.assertEqual(cfg["secrets"], {"rules": [], "allow": {"paths": [], "regexes": []}})
-        self.assertEqual(cfg["caps"]["taskBudgetUsd"], 25)
+        self.assertIsNone(cfg["caps"]["taskBudgetUsd"])  # nothing stops for its cost unless the user sets it

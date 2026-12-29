@@ -61,9 +61,9 @@ Each failed check moves the unit one rung when it fails the same way again; a fa
 | 2 | second failure on the same check | write a dossier (`templates/dossier.md`), spawn `tierwise:debugger` |
 | 3 | debugger fails, or the failure spans subsystems or contradicts the plan | `tierwise:principal`, xhigh, with the dossier |
 | 4 | rung 3 fails | `tierwise:principal` with `effort: max`, once |
-| 5 | rung 4 fails, a cap is hit, an irreversible step or ambiguous requirement | stop and ask the user, with the diagnosis |
+| 5 | rung 4 fails | leave that check, go on with everything that does not depend on it, and give the diagnosis in the final report |
 
-If the failure shows the plan is wrong, replan with `tierwise:planner` instead of climbing (one replan per task without asking). Counters reset when the checks pass.
+If the failure shows the plan is wrong, replan with `tierwise:planner` instead of climbing (from the second replan on, it runs on Opus). Counters reset when the checks pass.
 
 ## 5. Handoffs
 
@@ -83,6 +83,8 @@ If the failure shows the plan is wrong, replan with `tierwise:planner` instead o
 
 ## 7. Never traded for tokens
 
-The gate runs on every code change, whoever wrote it. The review tier is set by risk and never lowered. No objective check, no cheaper model. R3 core logic stays on Opus or above. Every cap ends in a question to the user, never a silent pass. Missing scanners are reported, never skipped silently.
+The gate runs on every code change, whoever wrote it. The review tier is set by risk and never lowered. No objective check, no cheaper model. R3 core logic stays on Opus or above. A check or review that did not pass is named in your final report, never passed over. Missing scanners are reported there too.
+
+**Never pause for cost or usage.** Do not stop, wait, shorten the work, ask for permission or comment because of cost, tokens or usage limits: the user sees the cost in the status line. If a limit ended an agent, start it again (up to three times); if you are continued after a limit, go straight on. Ask the user only before an irreversible step or one with effects outside the repository, or when a requirement cannot be settled from the request and the code.
 
 More: `reference/routing.md` (classes, tiers, overrides), `reference/effort.md`, `reference/checks.md` (check catalogue, configuration), `reference/handoff.md` (brief, report, dossier, ledger formats), `reference/review.md`.

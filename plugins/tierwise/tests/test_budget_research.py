@@ -38,11 +38,15 @@ class Budget(RepoTest):
         return guard.pre_agent({"cwd": self.root, "tool_name": "Agent", "permission_mode": permission_mode,
                                 "tool_input": {"subagent_type": subagent, "prompt": "go", "description": "d"}})
 
-    def test_default_cap_is_read_from_the_template(self):
-        self.assertEqual(default_config()["caps"]["taskBudgetUsd"], 25)
-        self.assertEqual(load_config(self.root)["caps"]["taskBudgetUsd"], 25)
+    def test_by_default_no_cost_stops_the_work(self):
+        self.assertIsNone(default_config()["caps"]["taskBudgetUsd"])
+        self.spend(5000)
+        for mode in ("default", "auto"):
+            for agent in ESCALATING + VERIFYING:
+                self.assertNotIn("budget", reason(self.spawn(agent, mode)), agent)
 
     def test_escalation_denied_at_and_past_the_cap(self):
+        self.config({"caps": {"taskBudgetUsd": 25}})
         for cost in (25, 31.5):
             self.spend(cost)
             for agent in ESCALATING:
@@ -56,21 +60,25 @@ class Budget(RepoTest):
                 self.assertIn("caps.taskBudgetUsd", text)
 
     def test_escalation_allowed_below_the_cap(self):
+        self.config({"caps": {"taskBudgetUsd": 25}})
         self.spend(24.99)
         for agent in ESCALATING:
             self.assertNotEqual(decision(self.spawn(agent)), "deny", agent)
 
     def test_verification_stays_allowed_past_the_cap(self):
+        self.config({"caps": {"taskBudgetUsd": 25}})
         self.spend(100)
         for agent in VERIFYING:
             self.assertNotEqual(decision(self.spawn(agent)), "deny", agent)
 
     def test_denied_spawn_is_not_counted(self):
+        self.config({"caps": {"taskBudgetUsd": 25}})
         self.spend(30)
         self.spawn("tierwise:planner")
         self.assertNotIn("planner", load_state(self.root)["task"].get("counters", {}))
 
     def test_cap_denies_before_auto_mode_asks_for_a_reissue(self):
+        self.config({"caps": {"taskBudgetUsd": 25}})
         self.spend(30)
         self.assertIn("task budget reached", reason(self.spawn("tierwise:planner", permission_mode="auto")))
 

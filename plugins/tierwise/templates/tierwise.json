@@ -24,8 +24,8 @@
     "parallelBuilders": 3,
     "gateBlocksPerTask": 8,
     "checkTimeoutSeconds": 300,
-    "taskBudgetUsd": 25,
-    "fableWeeklyOutputTokensWarn": 1500000
+    "taskBudgetUsd": null,
+    "fableWeeklyOutputTokensWarn": null
   },
   "risk": {
     "R3": [

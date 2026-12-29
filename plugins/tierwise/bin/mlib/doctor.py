@@ -140,7 +140,8 @@ def configuration(root, cfg):
     for key, value in sorted(caps.items()):
         if key not in base["caps"]:
             rows.append(row("warn", area, f"unknown key caps.{key} has no effect"))
-        elif isinstance(value, bool) or not isinstance(value, (int, float)) and not (key == "taskBudgetUsd" and value is None):
+        elif isinstance(value, bool) or not isinstance(value, (int, float)) and not (value is None and key in (
+                "taskBudgetUsd", "fableWeeklyOutputTokensWarn", "replansPerTask", "principalCallsPerTask")):
             rows.append(row("fail", area, f"caps.{key} must be a number"))
     for problem in C._secret_rules(cfg)[1] + C._secret_allow(cfg)[2]:
         rows.append(row("fail", area, problem))

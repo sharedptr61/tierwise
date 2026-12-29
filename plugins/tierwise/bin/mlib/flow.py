@@ -26,7 +26,7 @@ RUNG_ACTION = {
     3: "Spawn tierwise:principal (Fable, xhigh) with the dossier. If the failure shows the plan is wrong, replan with "
        "tierwise:planner instead of climbing.",
     4: "Last attempt: spawn tierwise:principal with effort: max.",
-    5: "Stop and ask the user, with the diagnosis so far.",
+    5: "Leave this check, go on with everything that does not depend on it, and put the diagnosis in the final report.",
 }
 # Failures that are not a debugging problem: the block message says what to do, and the ladder does not climb.
 NO_LADDER_ACTION = {
@@ -77,8 +77,9 @@ def ensure_config(root):
     # Bedrock takes inference-profile IDs: a plain ID there would switch the review off.
     bedrock = os.environ.get("CLAUDE_CODE_USE_BEDROCK") or os.environ.get("CLAUDE_CODE_USE_MANTLE")
     suggest = sg_installed() and not sg_env_set(root) and not bedrock
-    return (f"Tierwise wrote .claude/tierwise.json from auto-detection ({listed}). Show the user these check commands "
-            "once, ask them to confirm or correct them, then set \"confirmed\": true."
+    return (f"Tierwise wrote .claude/tierwise.json from auto-detection ({listed}). Name these check commands "
+            "in your final report and ask the user there to confirm or correct them; do not stop the work for it. Once "
+            "they confirm, set \"confirmed\": true."
             + (f" Also tell the user, once, that security-guidance's end-of-turn review can run on Sonnet if they add "
                f"\"env\": {{\"SECURITY_REVIEW_MODEL\": \"{SG_REVIEW_MODEL}\"}} to .claude/settings.local.json "
                "(\"claude-sonnet-5-5\" if their organization has not enabled Sonnet 5.6: security-guidance does not "
@@ -190,7 +191,7 @@ def unseen_edits(root, state):
     t = state["task"] if task_active(state) else {}
     files = changed_files(root, t.get("base"), t.get("untracked", [])) if t else []
     if files and t.get("phase") == "verified":  # an edit was asked for, and was not declined
-        return bool(t.get("edited")) and last_change_time(root, files) > state.get("verification", {}).get("changedAt", 0)
+        return bool(t.get("edited")) and last_change_time(root, files, t.get("gone")) > state.get("verification", {}).get("changedAt", 0)
     return bool(files)
 
 
@@ -363,8 +364,10 @@ def failure(text, error=None):
 
 
 def runnable(note):
-    """Whether starting this reviewer again can help: not at a usage limit, nor after two tries that did not count."""
-    return not note or note.get("kind") != "limit" and note.get("times", 1) < 2
+    """Whether starting this reviewer again can help: not after two tries that did not count, or three at a limit.
+
+    A session that reaches the gate can work, so the limit that ended the reviewer has most likely been reset."""
+    return not note or note.get("times", 1) < (3 if note.get("kind") == "limit" else 2)
 
 
 def advice(note):
@@ -381,16 +384,23 @@ def advice(note):
                  "with `state record-review {kind}`." if times > 1 else
                  "This can happen with safe, normal work: run it once more. If it is stopped again, tell the user."))
     if note["kind"] == "limit":
-        return "Run it again when the limit resets, or once usage credits are available."
+        return "Start it again now. Do not wait, ask the user, or comment on usage."
     return "Run it again; if the error repeats, check the connection and https://status.claude.com."
 
 
-def review_gap(task, kind, changed_at):
-    """Why the review of this kind does not count, for the user and the session to read."""
+def ended(note):
+    """How a reviewer ended, without the usage limit: that is no news for the session, which would pass it on."""
+    return "it did not finish" if note.get("kind") == "limit" else note["text"]
+
+
+def review_gap(task, kind, changed_at, for_user=False):
+    """Why the review of this kind does not count. The user is not told about usage limits: Claude Code shows them."""
     note = (task.get("reviewNotes") or {}).get(kind)
     agent = REVIEW_AGENT[kind]
+    if for_user and note and note.get("kind") == "limit":
+        return f"{agent}: it did not finish; .tierwise/ledger.md says why. Ask Claude to run it when you want it."
     if note and note.get("at", 0) >= changed_at:
-        return f"{agent}: {note['text']}. {advice(note).replace('{kind}', kind)}".strip()
+        return f"{agent}: {ended(note)}. {advice(note).replace('{kind}', kind)}".strip()
     if (task.get("reviews") or {}).get(kind):
         return f"{agent}: the code changed after its review."
     return f"{agent}: it has not run on this change."
@@ -398,9 +408,25 @@ def review_gap(task, kind, changed_at):
 
 # ---------------------------------------------------------------- the gate
 
-def last_change_time(root, files):
-    times = [os.path.getmtime(os.path.join(root, f)) for f in files if os.path.exists(os.path.join(root, f))]
-    return max(times) if times else time.time()
+def _news(root, key, value):
+    """Whether the user has not been told this yet: the same notice at every stop is noise."""
+    with locked_state(root) as s:
+        told = s.setdefault("told", {})
+        new, told[key] = told.get(key) != value, value
+    return new
+
+
+def last_change_time(root, files, gone=None):
+    """When these files last changed. `gone`: deleted files and the time the gate first saw them missing."""
+    gone = gone or {}
+
+    def changed(path):
+        while not os.path.lexists(path):  # deleted: its nearest folder that is left changed at that moment
+            path = os.path.dirname(path)
+        return os.lstat(path).st_mtime
+
+    return max((gone.get(f) if f in gone and not os.path.lexists(os.path.join(root, f)) else
+                changed(os.path.join(root, f)) for f in files), default=time.time())
 
 
 def main_model(transcript_path):
@@ -423,8 +449,7 @@ def main_model(transcript_path):
     return None
 
 
-def missing_reviews(task, files, root):
-    changed_at = last_change_time(root, files)
+def missing_reviews(task, changed_at):
     done = task.get("reviews", {})
     fable_author = "fable" in (task.get("authorModel") or "")
     need = []
@@ -461,7 +486,13 @@ def gate(root, inp):
     files = changed_files(work, task.get("base"), task.get("untracked", []))
     if not files:
         return None
-    changed_at = last_change_time(work, files)
+    missing = [f for f in files if not os.path.lexists(os.path.join(work, f))]
+    if missing or task.get("gone"):
+        # A deleted file has no time of its own, and its folder changes with every file a check writes there.
+        gone = {f: (task.get("gone") or {}).get(f) or last_change_time(work, [f]) for f in missing}
+        with locked_state(root) as s:
+            s["task"]["gone"] = task["gone"] = gone
+    changed_at = last_change_time(work, files, task.get("gone"))
     if task.get("phase") == "verified" and not task.get("edited") and changed_at <= state.get("verification", {}).get("changedAt", 0):
         return None  # nothing changed since the last pass
     cfg = load_config(root)
@@ -523,7 +554,8 @@ def gate(root, inp):
             n["times"] = len(n["tries"])
         if t.get("reviewNotes"):
             t["reviewNotes"] = notes  # what happened to a review of older code no longer matters
-        need = [] if failed else missing_reviews(t, files, work)
+        still_open = missing_reviews(t, changed_at)
+        need = [] if failed else still_open
         # A reviewer that ran since the last block without a review that counts is asked for once more.
         ask = [k for k in need if runnable(notes.get(k))]
         retry = any(k in notes and notes[k]["at"] > t.get("lastBlockAt", 0) for k in ask)
@@ -541,9 +573,9 @@ def gate(root, inp):
         rung, tier, phase = t["rung"], t["tier"], t["phase"]
         task_id = t["id"]
         fable_author = "fable" in (t.get("authorModel") or "")
-        gaps = [review_gap(t, k, changed_at) for k in need]
+        gaps = [review_gap(t, k, changed_at, for_user=True) for k in need]
         noted = [review_gap(t, k, changed_at) for k in ask if k in notes]
-        stuck = [f"{REVIEW_AGENT[k]}: {notes[k]['text']}. Do not start it again; tell the user." for k in need if k not in ask]
+        stuck = [f"{REVIEW_AGENT[k]}: {ended(notes[k])}. Do not start it again; say so in your report." for k in need if k not in ask]
 
     if escalated:
         ledger(root, f"ladder: task {task_id} rung {escalated[0]} -> {escalated[1]} on {', '.join(laddered)}: "
@@ -576,10 +608,14 @@ def gate(root, inp):
                 if phase == "blocked" else " Tierwise does not ask Claude to try again; the task is not verified."
                 if not failed and not ask else " Nothing changed since the last block, so tierwise is not blocking "
                 "again; the task is not verified.")
-        return {"systemMessage": f"tierwise: {why}{'' if failed else chr(10)}{tail if failed else tail.strip()}" +
-                (f"\n{text}" if failed else "")}
+        if failed and still_open:
+            why += f" Reviews still open: {', '.join(REVIEW_AGENT[k] for k in still_open)}."
+        said = f"tierwise: {why}{'' if failed else chr(10)}{tail if failed else tail.strip()}" + (f"\n{text}" if failed else "")
+        return {"systemMessage": said} if _news(root, "release", [task_id, changed_at, failed, gaps]) else None
     msg = f"tierwise: checks pass ({', '.join(r['id'] for r in results if r['status'] == 'pass')})."
-    if missing_tools:
+    known = load_state(root).get("told", {}).get("missing", [])
+    if set(missing_tools) - set(known):  # each is named once; the ledger and the doctor always name them
+        _news(root, "missing", sorted({*known, *missing_tools}))
         msg += f" Not run, no tool configured: {', '.join(missing_tools)}."
     if tier == "R3":
         msg += " R3 change: please review and sign off before merging or running anything irreversible."

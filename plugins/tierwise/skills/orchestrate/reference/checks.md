@@ -21,7 +21,7 @@ Written by auto-detection on the first code-changing prompt in a repository (`"c
 | race | investigation or high-risk task | `go test -race ./...` |
 | mutation | R3 code, when configured | `mutmut run`, `stryker run` |
 
-A plan adds checks with a `Checks:` line per unit. A check with no command is reported as MISSING in the gate's message and the ledger, never skipped silently. Ask the user before installing a scanner.
+A plan adds checks with a `Checks:` line per unit. A check with no command is reported as MISSING in the ledger every time and in the gate's message once per project. Ask the user before installing a scanner.
 
 **Syntax and affected** fail fast: after either fails, the other non-security checks are reported as SKIPPED ("an earlier check failed") and run on the next pass. Secrets, sast, sca and iac still run. A skipped check is not a pass.
 
@@ -42,7 +42,7 @@ An allow regex is tested against the matched secret only, never the rest of the 
 "syntax": {"exclude": ["tests/fixtures/**", "src/generated/**"]}
 ```
 
-**Task budget.** `caps.taskBudgetUsd` (list-price equivalent; usage of your limits on a subscription): once the task's measured cost reaches it, the guard refuses new planner, principal and debugger spawns and asks the user to continue or stop. Scouts, analysts, builders and reviewers still run. It needs the mod, which measures the usage.
+**Task budget.** `caps.taskBudgetUsd` (list-price equivalent; usage of your limits on a subscription) is off by default; never suggest or set it yourself. If the user has set it: once the task's measured cost reaches it, the guard refuses new planner, principal and debugger spawns and asks the user to continue or stop. Scouts, analysts, builders and reviewers still run. It needs the mod, which measures the usage.
 
 **Ladder audit.** Each climb is one ledger line: `ladder: task <id> rung <a> -> <b> on <checks>: <action>`, followed by the gate line. Syntax and secrets failures do not climb the ladder.
 
@@ -50,7 +50,7 @@ An allow regex is tested against the matched secret only, never the rest of the 
 
 - `select-checks`: the checks the current change needs, as JSON.
 - `run-checks [--only a,b]`: run them now; digest on stdout, full logs in `.tierwise/reports/checks/<time>/`.
-- `run-checks --gate`: the Stop hook. Defers while Tierwise agents still run in the background; blocks while checks fail (with the ladder rung) or required reviews are missing; gives up after `caps.gateBlocksPerTask` blocks or rung 5 and tells the user.
+- `run-checks --gate`: the Stop hook. Defers while Tierwise agents still run in the background; blocks while checks fail (with the ladder rung) or required reviews are missing; gives up after `caps.gateBlocksPerTask` blocks or rung 5 and tells the user once.
 - `red-green --cmd "<cmd>" --tests <files>`: the regression test must fail on the task base and pass now.
 
 ## Tests by kind of change

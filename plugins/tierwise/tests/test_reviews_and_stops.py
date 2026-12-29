@@ -1,6 +1,7 @@
 """Only an accepted, finished review counts, and a stopped agent is explained instead of silently missing."""
 import json
 import os
+import shutil
 import time
 import unittest.mock
 
@@ -134,13 +135,90 @@ class AcceptedReviews(Base):
         self.stop(self.rows(FORM.format("partial - again")))
         self.assertNotIn("ask it to finish", self.said(blocks=False))
 
-    def test_a_usage_limit_does_not_hold_the_session(self):
+    def test_a_review_a_limit_cut_short_is_started_again(self):
         self.start(tier="R1")
         self.write("PASS", "")
         self.write("app/core.py", "x = 1\n")
         self.said(blocks=True)
+        for n in range(2):  # the session runs, so the limit has been reset
+            self.assertIsNone(self.die(NO_CREDITS, error="rate_limit", agent_id=f"a{n}"))
+            said = self.said(blocks=True)
+            self.assertIn("Start it again now", said)
+            self.assertNotIn("when the limit resets", said)
+        self.die(NO_CREDITS, error="rate_limit", agent_id="a2")  # a limit that stays must not loop
+        said = self.said(blocks=False)
+        self.assertNotIn("limit", said)
+        self.assertIn("did not finish", said)
+
+    def test_a_review_of_a_deletion_counts(self):
+        self.write("app/old/unused.py", "x = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "old")
+        self.start(tier="R1")
+        self.write("PASS", "")
+        shutil.rmtree(os.path.join(self.root, "app", "old"))
+        self.said(blocks=True)
+        time.sleep(0.05)
+        self.stop(self.rows(FORM.format("done - ready")))
+        self.assertIn("checks pass", self.said(blocks=False))
+        self.assertEqual(load_state(self.root)["task"]["phase"], "verified")
+
+    def test_a_check_that_writes_beside_a_deleted_file_does_not_undo_the_review(self):
+        self.write("app/unused.py", "x = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "old")
+        self.config({"checks": {"unit": "rm -f app/.coverage; touch app/.coverage"}})
+        self.write(".git/info/exclude", ".coverage\n.tierwise/\n")
+        self.start(tier="R1")
+        os.unlink(os.path.join(self.root, "app", "unused.py"))
+        self.write("app/core.py", "x = 1\n")
+        self.said(blocks=True)
+        time.sleep(0.05)
+        self.stop(self.rows(FORM.format("done - ready")))
+        self.assertIn("checks pass", self.said(blocks=False))
+
+    def test_a_limit_does_not_use_up_the_tries_of_a_later_report(self):
+        self.start(tier="R1")
+        self.write("PASS", "")
+        self.write("app/core.py", "x = 1\n")
         self.die(NO_CREDITS, error="rate_limit")
-        self.assertIn("stopped by a usage limit", self.said(blocks=False))
+        self.stop(self.rows(FORM.format("partial - tests did not run")))
+        self.assertIn("ask it to finish", self.said(blocks=True))
+
+    def test_the_session_is_not_given_the_limit_to_talk_about(self):
+        self.start(tier="R2")
+        self.write("PASS", "")
+        self.write("app/core.py", "x = 1\n")
+        for n in range(3):
+            self.die(NO_CREDITS, error="rate_limit", agent_id=f"a{n}")
+        said = self.said(blocks=True)  # the security review is still to be asked for
+        self.assertNotIn("limit", said.replace("Do not wait, ask the user, or comment on usage", ""))
+        self.assertNotIn("credits", said)
+
+    def test_the_same_notice_is_shown_once(self):
+        self.start(tier="R1")
+        self.write("PASS", "")
+        self.write("app/core.py", "x = 1\n")
+        self.said(blocks=True)
+        self.assertIn("not verified", self.said(blocks=False))
+        self.assertIsNone(flow.gate(self.root, {"cwd": self.root}))
+
+    def test_missing_tools_are_named_once(self):
+        def ends(n):
+            self.start(tier="R2")
+            with locked_state(self.root) as s:
+                s["task"]["reviews"] = {"code": time.time() + 99, "security": time.time() + 99}
+            self.write("PASS", "")
+            self.write("app/core.py", f"x = {n}\n")
+            return flow.gate(self.root, {"cwd": self.root})["systemMessage"]
+        self.assertIn("no tool configured", ends(1))
+        with locked_state(self.root) as s:
+            s["task"]["phase"] = "closed"
+        self.assertNotIn("no tool configured", ends(2))
+        with locked_state(self.root) as s:
+            s["task"]["phase"] = "closed"
+            s["told"]["missing"] = s["told"]["missing"][1:]  # one of them is news again
+        self.assertIn("no tool configured", ends(3))
 
     def test_what_happened_to_older_code_is_forgotten(self):
         self.start(tier="R1")
@@ -202,7 +280,7 @@ class StoppedAgents(Base):
         self.assertNotIn("run it once more", said)
 
     def test_stops_before_the_first_gate_do_not_order_another_try(self):
-        for text, error, times in ((SAFEGUARDS, "invalid_request", 2), (NO_CREDITS, "rate_limit", 1)):
+        for text, error, times in ((SAFEGUARDS, "invalid_request", 2), (NO_CREDITS, "rate_limit", 3)):
             with self.subTest(error):
                 self.start(tier="R1")
                 self.write("PASS", "")
@@ -266,16 +344,8 @@ class StoppedAgents(Base):
                 self.start()
                 with locked_state(self.root) as s:
                     s["fable"] = {}
-                said = self.die(text, "tierwise:planner", "rate_limit", agent_id=f"p{n}")["systemMessage"]
+                self.assertIsNone(self.die(text, "tierwise:planner", "rate_limit", agent_id=f"p{n}"))
                 self.assertEqual(load_state(self.root)["fable"].get("exhausted"), week_key() if out else None)
-                self.assertEqual("opus" in said, out)
-
-    def test_a_planner_on_opus_at_a_limit_is_not_called_a_fable_limit(self):
-        self.start()
-        with locked_state(self.root) as s:
-            s["fable"] = {"week": week_key(), "output": 0, "exhausted": week_key()}
-        said = self.die("You've hit your 5-hour limit", "tierwise:planner", "rate_limit")["systemMessage"]
-        self.assertNotIn("Fable", said)
 
     def test_an_old_stop_found_late_changes_nothing_now(self):
         self.start(tier="R1")
@@ -315,14 +385,12 @@ class StoppedAgents(Base):
 
     def test_a_planner_or_principal_a_limit_stopped_does_not_use_up_a_call(self):
         self.start()
-        for agent, allowed in (("tierwise:planner", 2), ("tierwise:principal", 2)):
+        for agent in ("tierwise:planner", "tierwise:principal"):
             with self.subTest(agent):
                 call = {"cwd": self.root, "tool_input": {"subagent_type": agent, "prompt": "x"}}
                 guard.pre_agent(call)
                 self.die(NO_CREDITS, agent, "rate_limit", agent_id=agent[9:])
-                out = [guard.pre_agent(call) or {} for _ in range(allowed + 1)]
-                refused = [(o.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny" for o in out]
-                self.assertEqual(refused, [False] * allowed + [True])
+                self.assertEqual(load_state(self.root)["task"]["counters"][agent[9:]], 0)
 
     def test_a_planner_the_safeguards_stopped_does_use_up_a_call(self):
         self.start()

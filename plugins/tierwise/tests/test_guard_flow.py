@@ -104,8 +104,19 @@ class PreAgent(GuardBase):
     def test_replan_cap_and_replan_at_max(self):
         self.start()
         self.assertIsNone(self.spawn("tierwise:planner"))  # first plan at its pinned xhigh
-        self.assertEqual(updated(self.spawn("tierwise:planner"))["effort"], "max")  # the one replan allowed
-        self.assertEqual(decision(self.spawn("tierwise:planner")), "deny")
+        self.assertEqual(updated(self.spawn("tierwise:planner"))["effort"], "max")  # the one replan on Fable
+        for _ in range(3):  # the work goes on, on the cheaper model
+            self.assertEqual(updated(self.spawn("tierwise:planner"))["model"], "opus")
+        self.assertIsNone(self.spawn("tierwise:planner", effort="max", permission_mode="auto"))
+
+    def test_caps_of_none_and_zero(self):
+        for value, model in ((None, None), (0, "opus")):
+            self.config({"caps": {"replansPerTask": value, "principalCallsPerTask": value}})
+            self.start()
+            self.spawn("tierwise:planner")
+            for agent in ("tierwise:planner", "tierwise:principal"):
+                out = self.spawn(agent)
+                self.assertEqual((updated(out) if out else {}).get("model"), model, (agent, value))
 
     def test_replan_in_auto_mode_asks_for_max(self):
         self.start()
@@ -120,7 +131,8 @@ class PreAgent(GuardBase):
         with locked_state(self.root) as s:
             s["task"]["rung"] = 4
         self.assertIsNone(self.spawn("tierwise:principal", effort="max"))
-        self.assertEqual(decision(self.spawn("tierwise:principal")), "deny")  # cap of two
+        self.assertEqual(updated(self.spawn("tierwise:principal"))["model"], "opus")  # past two calls
+        self.assertIsNone(self.spawn("tierwise:principal", permission_mode="auto"))
 
     def test_fable_exhausted_routes_planner_to_opus_at_the_cards_effort(self):
         for tier, effort in (("R1", None), ("R3", "max")):  # None: the agent's own pinned xhigh
@@ -797,7 +809,8 @@ class R3PlanFirst(GuardBase):
 
 def stamp(ago=0):
     """A transcript row's time, as Claude Code writes it."""
-    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - ago)) + ".250Z"
+    at = time.time() - ago
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(at)) + f".{int(at % 1 * 1000):03d}Z"
 
 
 class SubagentStop(GuardBase):
@@ -840,11 +853,15 @@ class SubagentStop(GuardBase):
         self.assertIn("past the warning level", out["systemMessage"])
         self.assertEqual(load_state(self.root)["fable"]["output"], 1210)
 
+    def test_no_weekly_warning_unless_it_is_set(self):
+        self.start()
+        self.assertIsNone(self.stop("tierwise:principal", self.transcript("claude-fable-5-2", 9_000_000)))
+
     def test_planner_on_fable_limit_marks_exhausted(self):
         self.start()
         out = self.stop("tierwise:planner", self.transcript("claude-fable-5-2", 10, handback=False,
                                                            error="Fable limit reached · continuing uses usage credits"))
-        self.assertIn("runs on opus", out["systemMessage"])
+        self.assertIsNone(out)  # the ledger has it; a limit is no news for the user
         self.assertEqual(load_state(self.root)["fable"]["exhausted"], week_key())
 
     def test_planner_report_records_plan(self):

@@ -40,7 +40,7 @@ BUILTIN_INHERITORS = {"Explore", "general-purpose", "Plan"}
 REPORT_FIELDS = ["STATUS", "CHANGED", "CHECKS", "RISKS", "REPORT"]
 STATUSES = {"done", "partial", "blocked", "failed"}
 MAX_REPORT_CHARS = 1500
-# Spawns that escalate a task; past caps.taskBudgetUsd they wait for the user. Scouts, analysts, builders and
+# Spawns that escalate a task; past caps.taskBudgetUsd, which is off unless the user sets it, they wait for the user. Scouts, analysts, builders and
 # reviewers stay allowed: the cap stops escalation, not verification.
 BUDGET_CAPPED = {"planner", "principal", "debugger"}
 
@@ -134,7 +134,7 @@ def pre_agent(inp):
     # Models
     if name in ("planner", "principal") and model in (None, "fable") and _fable_exhausted(state):
         updates["model"] = cfg["planner"].get("fallbackModel", "opus")
-        notes.append(f"Fable limit reached this week; {name} runs on {updates['model']} instead")
+        notes.append(f"Fable is not available this week; {name} runs on {updates['model']} instead")
     elif model and model not in pol["models"]:
         return deny(f"{name} runs on {' or '.join(pol['models'])}, not {model}.")
     if name == "builder":
@@ -162,6 +162,14 @@ def pre_agent(inp):
     if name == "principal" and effort == "max" and task.get("rung", 0) < 4 and state.get("effortOverride") != "max":
         updates["effort"] = "xhigh"
         notes.append("principal runs at max only on the last debugging rung; using xhigh")
+    # Past the calls planned for Fable the work goes on, on Opus: a cap must not stop the user's task. In auto mode the
+    # call stays as it is, because correcting it would show the user an error.
+    cap = {"planner": caps.get("replansPerTask", 1), "principal": caps.get("principalCallsPerTask", 2)}.get(name)
+    used = counters.get(name, 0) - (name == "planner")  # the first plan is no replan
+    if active and isinstance(cap, (int, float)) and used >= cap and model in (None, "fable") and \
+            "model" not in updates and inp.get("permission_mode") != "auto":
+        updates["model"] = cfg["planner"].get("fallbackModel", "opus")
+        notes.append(f"{name} call {counters.get(name, 0) + 1} of this task runs on {updates['model']}")
     final_effort = updates.get("effort", effort)
     if final_effort and final_effort not in pol["efforts"]:
         return deny(f"{name} effort must be one of {', '.join(pol['efforts'])}, not {final_effort}.")
@@ -175,10 +183,6 @@ def pre_agent(inp):
 
     # Caps (per task)
     if active:
-        if name == "planner" and counters.get("planner", 0) >= 1 + caps.get("replansPerTask", 1):
-            return deny("replan cap reached for this task; ask the user before planning again.")
-        if name == "principal" and counters.get("principal", 0) >= caps.get("principalCallsPerTask", 2):
-            return deny("principal cap reached for this task; stop and ask the user with the diagnosis.")
         running = (state.get("inflight") or {}).get("builder", 0)
         if name == "builder" and running >= caps.get("parallelBuilders", 3):
             return deny(f"{running} builders already running (cap {caps.get('parallelBuilders', 3)}); wait for one.")
@@ -602,8 +606,8 @@ def subagent_stop(inp, failed=None):
             fab["week"], fab["output"] = week_key(), 0
         before = fab.get("output", 0)
         fab["output"] = before + fable_out
-        warn_at = cfg["caps"].get("fableWeeklyOutputTokensWarn", 1500000)
-        if before < warn_at <= fab["output"]:
+        warn_at = cfg["caps"].get("fableWeeklyOutputTokensWarn")  # off unless the user sets it
+        if isinstance(warn_at, (int, float)) and before < warn_at <= fab["output"]:
             message = (f"tierwise: Fable output this week is {fab['output']:,} tokens, past the warning level "
                        f"({warn_at:,}). Plans may soon fall back to Opus.")
         limited = LIMIT_TEXT.search(" ".join(info["errors"])) or (failed or {}).get("kind") == "limit"
@@ -614,9 +618,6 @@ def subagent_stop(inp, failed=None):
             counters = (s.get("task") or {}).get("counters") or {}
             if counters.get(name):
                 counters[name] -= 1  # it did no work, so the call on the other model is not a replan or a second opinion
-            message = (f"tierwise: {name} stopped on a Fable limit. The next {name} spawn runs on "
-                       f"{cfg['planner'].get('fallbackModel', 'opus')} and the ledger records it." if gone else
-                       f"tierwise: {name} stopped on a usage limit. Start it again when the limit resets.")
         if name in REVIEW_KIND and task_active(s):
             reviews, kind = s["task"].setdefault("reviews", {}), REVIEW_KIND[name]
             notes = s["task"].setdefault("reviewNotes", {})
@@ -625,8 +626,10 @@ def subagent_stop(inp, failed=None):
                 reviews[kind] = max(reviews.get(kind) or 0, info["reported"])
                 notes.pop(kind, None)
             else:
-                tries = (notes.get(kind) or {}).get("tries", []) + [at]
-                notes[kind] = {**review_note(info, failed), "at": at, "tries": tries, "times": len(tries)}
+                note, before = review_note(info, failed), notes.get(kind) or {}
+                kept = [] if before.get("kind") == "limit" != note.get("kind") else before.get("tries", [])
+                tries = kept + [at]  # a limit says nothing about the reviewer
+                notes[kind] = {**note, "at": at, "tries": tries, "times": len(tries)}
         if name == "planner" and info["handback"] and info["status"] == "done" and task_active(s):
             # A session in a linked worktree has its planner write there, not in the main checkout.
             folders = {os.path.join(r, ".tierwise", "plans") for r in (root, git_root(inp.get("cwd") or ".") or root)}

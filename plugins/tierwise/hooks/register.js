@@ -37,7 +37,7 @@ export function activeTaskId(state) {
 }
 
 // Add one request to the active task's entry in .tierwise/usage.json, which the spawn guard reads for
-// caps.taskBudgetUsd. Other tasks' entries are kept; a file that does not parse is left alone.
+// caps.taskBudgetUsd (off by default). Other tasks' entries are kept; a file that does not parse is left alone.
 async function recordTaskUsage($, root, step) {
   const taskId = activeTaskId(await readState($, root))
   if (!taskId) return
